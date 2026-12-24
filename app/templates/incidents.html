@@ -1,0 +1,127 @@
+{% extends "base.html" %}
+{% block title %}Инциденты и оповещения — PulseWatch{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Журнал инцидентов и оповещений</h1>
+    <p class="page-subtitle">История отказов веб-сервисов, длительность простоев и аудит доставки уведомлений</p>
+  </div>
+  <select id="inc-filter" onchange="loadIncidents()">
+    <option value="">Все инциденты</option>
+    <option value="open">Только открытые</option>
+    <option value="resolved">Только решённые</option>
+  </select>
+</div>
+
+<section class="card" style="margin-bottom:20px;">
+  <h2 style="margin:0 0 12px; font-size:1.05rem;">Инциденты</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Статус</th>
+          <th>Сервис</th>
+          <th>Начало</th>
+          <th>Завершение</th>
+          <th>Длительность</th>
+          <th>Причина</th>
+          <th>Действия</th>
+        </tr>
+      </thead>
+      <tbody id="incidents-tbody">
+        <tr><td colspan="7" class="empty-state">Загрузка...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2 style="margin:0 0 12px; font-size:1.05rem;">Журнал событий оповещения</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Время</th>
+          <th>Событие</th>
+          <th>Сервис</th>
+          <th>Доставка</th>
+          <th>Сообщение</th>
+        </tr>
+      </thead>
+      <tbody id="alert-logs-tbody">
+        <tr><td colspan="5" class="empty-state">Загрузка...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadIncidents() {
+  const status = document.getElementById("inc-filter").value;
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  try {
+    const [incidents, logs] = await Promise.all([
+      PulseWatch.apiFetch(`/api/incidents${query}`),
+      PulseWatch.apiFetch("/api/alerts/logs?limit=50"),
+    ]);
+
+    const incBody = document.getElementById("incidents-tbody");
+    if (!incidents.length) {
+      incBody.innerHTML = `<tr><td colspan="7" class="empty-state">Инцидентов нет</td></tr>`;
+    } else {
+      incBody.innerHTML = incidents
+        .map(
+          (i) => `
+          <tr>
+            <td>${PulseWatch.statusBadge(i.status)}</td>
+            <td><a href="/monitors/${i.monitor_id}">${PulseWatch.escapeHtml(i.monitor_name || "#" + i.monitor_id)}</a></td>
+            <td class="muted">${PulseWatch.formatTime(i.started_at)}</td>
+            <td class="muted">${PulseWatch.formatTime(i.resolved_at)}</td>
+            <td class="num">${PulseWatch.formatDuration(i.duration_seconds)}</td>
+            <td>${PulseWatch.escapeHtml(i.cause)}</td>
+            <td>
+              ${i.status === "open" ? `<button class="btn btn-sm" onclick="resolveIncident(${i.id})">Закрыть</button>` : "—"}
+            </td>
+          </tr>`
+        )
+        .join("");
+    }
+
+    const logBody = document.getElementById("alert-logs-tbody");
+    if (!logs.length) {
+      logBody.innerHTML = `<tr><td colspan="5" class="empty-state">Событий оповещения ещё не было</td></tr>`;
+    } else {
+      logBody.innerHTML = logs
+        .map(
+          (l) => `
+          <tr>
+            <td class="muted">${PulseWatch.formatTime(l.created_at)}</td>
+            <td><span class="badge badge-type">${PulseWatch.escapeHtml(l.event_type)}</span></td>
+            <td>${PulseWatch.escapeHtml(l.monitor_name || "Система")}</td>
+            <td class="mono">${PulseWatch.escapeHtml(l.delivery_status)}${l.error_detail ? " (" + PulseWatch.escapeHtml(l.error_detail) + ")" : ""}</td>
+            <td>${PulseWatch.escapeHtml(l.message)}</td>
+          </tr>`
+        )
+        .join("");
+    }
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+async function resolveIncident(id) {
+  try {
+    await PulseWatch.apiFetch(`/api/incidents/${id}/resolve`, { method: "POST" });
+    PulseWatch.showToast("Инцидент закрыт");
+    await loadIncidents();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+loadIncidents();
+</script>
+{% endblock %}

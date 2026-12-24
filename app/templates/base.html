@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}PulseWatch — Мониторинг веб-сервисов{% endblock %}</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="{{ '/' if user else '/status' }}">
+        <span class="brand-dot"></span>
+        <span>PulseWatch</span>
+      </a>
+
+      <nav class="nav-links">
+        {% if user %}
+          <a class="nav-link {{ 'active' if active_page == 'dashboard' else '' }}" href="/">Обзор</a>
+          <a class="nav-link {{ 'active' if active_page == 'incidents' else '' }}" href="/incidents">Инциденты</a>
+          <a class="nav-link {{ 'active' if active_page == 'settings' else '' }}" href="/settings">Уведомления</a>
+        {% endif %}
+        <a class="nav-link {{ 'active' if active_page == 'status' else '' }}" href="/status">Статусная страница</a>
+        {% if user %}
+          <a class="nav-link" href="/docs" target="_blank" rel="noopener">API Docs</a>
+        {% endif %}
+      </nav>
+
+      <div class="nav-actions">
+        {% block topbar_extra %}{% endblock %}
+        {% if user %}
+          <span class="muted">{{ user.username }}</span>
+          <button class="btn btn-sm" type="button" onclick="PulseWatch.logout()">Выйти</button>
+        {% else %}
+          <a class="btn btn-sm" href="/login">Вход</a>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+
+  <div id="pw-toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,250 @@
+{% extends "base.html" %}
+{% block title %}Каналы уведомлений — PulseWatch{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Каналы уведомлений</h1>
+    <p class="page-subtitle">Настройка интеграций Webhook и Telegram для оповещений о сбоях и истечении SSL</p>
+  </div>
+</div>
+
+<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:18px;">
+  <section class="card">
+    <h2 style="margin:0 0 14px; font-size:1.05rem;">Добавить канал</h2>
+    <div id="ch-error" class="form-error"></div>
+    <form id="channel-form" onsubmit="createChannel(event)" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="form-field">
+        <label for="ch-name">Название канала *</label>
+        <input id="ch-name" required maxlength="120" placeholder="Например: Команда DevOps Webhook" />
+      </div>
+      <div class="form-field">
+        <label for="ch-type">Тип канала</label>
+        <select id="ch-type" onchange="toggleChannelFields()">
+          <option value="webhook">Webhook (HTTP POST JSON)</option>
+          <option value="telegram">Telegram Bot</option>
+        </select>
+      </div>
+      <div class="form-field webhook-only">
+        <label for="ch-url">Webhook URL *</label>
+        <input id="ch-url" placeholder="https://hooks.example.com/services/..." />
+      </div>
+      <div class="form-field tg-only" style="display:none;">
+        <label for="ch-tg-token">Bot Token *</label>
+        <input id="ch-tg-token" placeholder="123456:ABC-DEF..." />
+      </div>
+      <div class="form-field tg-only" style="display:none;">
+        <label for="ch-tg-chat">Chat ID *</label>
+        <input id="ch-tg-chat" placeholder="-1001234567890" />
+      </div>
+
+      <label class="checkbox-row"><input id="ch-down" type="checkbox" checked /> Оповещать о падении (DOWN)</label>
+      <label class="checkbox-row"><input id="ch-recovery" type="checkbox" checked /> Оповещать о восстановлении (RECOVERY)</label>
+      <label class="checkbox-row"><input id="ch-ssl" type="checkbox" checked /> Предупреждать об истечении SSL</label>
+
+      <button class="btn btn-primary" type="submit">Создать канал</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2 style="margin:0 0 14px; font-size:1.05rem;">Настроенные каналы</h2>
+    <div id="channels-list" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="empty-state">Загрузка...</div>
+    </div>
+  </section>
+</div>
+
+<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:18px; margin-top:18px;">
+  <section class="card">
+    <h2 style="margin:0 0 14px; font-size:1.05rem;">Смена пароля администратора</h2>
+    <div id="pwd-error" class="form-error"></div>
+    <form id="pwd-form" onsubmit="changePassword(event)" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="form-field">
+        <label for="pwd-current">Текущий пароль *</label>
+        <input id="pwd-current" type="password" required autocomplete="current-password" />
+      </div>
+      <div class="form-field">
+        <label for="pwd-new">Новый пароль (мин. 6 символов) *</label>
+        <input id="pwd-new" type="password" required minlength="6" autocomplete="new-password" />
+      </div>
+      <button class="btn btn-primary" type="submit">Обновить пароль</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2 style="margin:0 0 14px; font-size:1.05rem;">Сводные SLA-отчёты (CSV)</h2>
+    <p class="muted" style="margin-top:0;">Выгрузка сводной таблицы доступности, времени простоя и задержки отклика по всем сервисам.</p>
+    <div class="toolbar-group">
+      <a class="btn" href="/api/reports/summary.csv?period=24h">За 24 часа</a>
+      <a class="btn" href="/api/reports/summary.csv?period=7d">За 7 дней</a>
+      <a class="btn" href="/api/reports/summary.csv?period=30d">За 30 дней</a>
+    </div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+function toggleChannelFields() {
+  const isWebhook = document.getElementById("ch-type").value === "webhook";
+  document.querySelectorAll(".webhook-only").forEach((el) => (el.style.display = isWebhook ? "flex" : "none"));
+  document.querySelectorAll(".tg-only").forEach((el) => (el.style.display = isWebhook ? "none" : "flex"));
+}
+
+async function loadChannels() {
+  try {
+    const channels = await PulseWatch.apiFetch("/api/alerts/channels");
+    const container = document.getElementById("channels-list");
+    if (!channels.length) {
+      container.innerHTML = `<div class="empty-state">Внешние каналы ещё не настроены. Все события фиксируются во внутреннем журнале.</div>`;
+      return;
+    }
+    container.innerHTML = channels
+      .map(
+        (c) => `
+        <div class="card" style="background:var(--bg-elevated); padding:14px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div>
+              <strong>${PulseWatch.escapeHtml(c.name)}</strong>
+              <span class="badge badge-type" style="margin-left:6px;">${PulseWatch.escapeHtml(c.channel_type)}</span>
+            </div>
+            <div class="actions-cell">
+              <button class="btn btn-sm" onclick="testChannel(${c.id}, this)">Тест</button>
+              <button class="btn btn-sm" onclick="toggleChannel(${c.id}, ${!c.is_enabled})">${c.is_enabled ? "Выкл." : "Вкл."}</button>
+              <button class="btn btn-sm btn-danger" onclick="deleteChannel(${c.id})">Удалить</button>
+            </div>
+          </div>
+          <div class="mono muted" style="margin-top:6px;">${PulseWatch.escapeHtml(JSON.stringify(c.config_masked))}</div>
+          <div class="muted" style="margin-top:4px; font-size:0.78rem;">
+            Статус: ${c.is_enabled ? "Активен" : "Отключён"} · Триггеры:
+            ${[c.notify_on_down ? "DOWN" : null, c.notify_on_recovery ? "RECOVERY" : null, c.notify_on_ssl_warn ? "SSL" : null].filter(Boolean).join(", ") || "Нет"}
+          </div>
+        </div>`
+      )
+      .join("");
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+async function createChannel(event) {
+  event.preventDefault();
+  const errBox = document.getElementById("ch-error");
+  errBox.classList.remove("visible");
+
+  const type = document.getElementById("ch-type").value;
+  const config =
+    type === "webhook"
+      ? { url: document.getElementById("ch-url").value.trim() }
+      : {
+          bot_token: document.getElementById("ch-tg-token").value.trim(),
+          chat_id: document.getElementById("ch-tg-chat").value.trim(),
+        };
+
+  try {
+    await PulseWatch.apiFetch("/api/alerts/channels", {
+      method: "POST",
+      body: JSON.stringify({
+        name: document.getElementById("ch-name").value.trim(),
+        channel_type: type,
+        config,
+        notify_on_down: document.getElementById("ch-down").checked,
+        notify_on_recovery: document.getElementById("ch-recovery").checked,
+        notify_on_ssl_warn: document.getElementById("ch-ssl").checked,
+      }),
+    });
+    document.getElementById("channel-form").reset();
+    async function changePassword(event) {
+  event.preventDefault();
+  const errBox = document.getElementById("pwd-error");
+  errBox.classList.remove("visible");
+
+  try {
+    await PulseWatch.apiFetch("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({
+        current_password: document.getElementById("pwd-current").value,
+        new_password: document.getElementById("pwd-new").value,
+      }),
+    });
+    document.getElementById("pwd-form").reset();
+    PulseWatch.showToast("Пароль администратора обновлён");
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.add("visible");
+  }
+}
+
+toggleChannelFields();
+    PulseWatch.showToast("Канал уведомлений добавлен");
+    await loadChannels();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.add("visible");
+  }
+}
+
+async function testChannel(id, btn) {
+  btn.disabled = true;
+  try {
+    const res = await PulseWatch.apiFetch(`/api/alerts/channels/${id}/test`, { method: "POST" });
+    if (res.delivery_status === "sent") {
+      PulseWatch.showToast("Тестовое уведомление отправлено");
+    } else {
+      PulseWatch.showToast(`Ошибка доставки: ${res.error_detail || res.delivery_status}`, true);
+    }
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function toggleChannel(id, nextState) {
+  try {
+    await PulseWatch.apiFetch(`/api/alerts/channels/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ is_enabled: nextState }),
+    });
+    await loadChannels();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+async function deleteChannel(id) {
+  if (!confirm("Удалить канал уведомлений?")) return;
+  try {
+    await PulseWatch.apiFetch(`/api/alerts/channels/${id}`, { method: "DELETE" });
+    PulseWatch.showToast("Канал удалён");
+    await loadChannels();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+async function changePassword(event) {
+  event.preventDefault();
+  const errBox = document.getElementById("pwd-error");
+  errBox.classList.remove("visible");
+
+  try {
+    await PulseWatch.apiFetch("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({
+        current_password: document.getElementById("pwd-current").value,
+        new_password: document.getElementById("pwd-new").value,
+      }),
+    });
+    document.getElementById("pwd-form").reset();
+    PulseWatch.showToast("Пароль администратора обновлён");
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.add("visible");
+  }
+}
+
+toggleChannelFields();
+loadChannels();
+</script>
+{% endblock %}

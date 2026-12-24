@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Статус сервисов — PulseWatch{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Публичная статусная страница</h1>
+    <p class="page-subtitle">Актуальное состояние отслеживаемых веб-сервисов за последние 24 часа</p>
+  </div>
+  <button class="btn" type="button" onclick="window.location.reload()">Обновить</button>
+</div>
+
+<div class="status-banner {{ overall_code }}">
+  <div>
+    <strong style="font-size:1.1rem;">{{ overall_label }}</strong>
+  </div>
+  <span class="muted">Активных сервисов: {{ service_cards|length }}</span>
+</div>
+
+{% if open_incidents %}
+<section class="card" style="margin-bottom:20px; border-color:rgba(239,68,68,0.45);">
+  <h2 style="margin:0 0 10px; font-size:1rem; color:#fecaca;">Активные инциденты</h2>
+  {% for inc, mon_name in open_incidents %}
+    <div style="padding:8px 0; border-top:1px solid var(--border);">
+      <strong>{{ mon_name }}</strong> — {{ inc.cause }}
+      <span class="muted">(начало: {{ inc.started_at.strftime('%d.%m %H:%M UTC') }})</span>
+    </div>
+  {% endfor %}
+</section>
+{% endif %}
+
+<div style="display:flex; flex-direction:column; gap:14px;">
+  {% if not service_cards %}
+    <div class="card empty-state">Нет активных сервисов для отображения.</div>
+  {% endif %}
+
+  {% for item in service_cards %}
+    {% set mon = item.monitor %}
+    <article class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+        <div>
+          <strong style="font-size:1.05rem;">{{ mon.name }}</strong>
+          <span class="badge badge-type" style="margin-left:8px;">{{ mon.monitor_type }}</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:14px;">
+          <span class="muted num">
+            Uptime 24ч:
+            <strong>{{ item.uptime_24h ~ '%' if item.uptime_24h is not none else '—' }}</strong>
+          </span>
+          <span class="muted num">
+            Сред. отклик:
+            <strong>{{ (item.avg_latency_ms|round|int ~ ' мс') if item.avg_latency_ms is not none else '—' }}</strong>
+          </span>
+          {% if mon.current_status == 'up' %}
+            <span class="badge badge-up"><span class="badge-dot"></span>Работает</span>
+          {% elif mon.current_status == 'degraded' %}
+            <span class="badge badge-degraded"><span class="badge-dot"></span>Деградация</span>
+          {% elif mon.current_status == 'down' %}
+            <span class="badge badge-down"><span class="badge-dot"></span>Недоступен</span>
+          {% else %}
+            <span class="badge badge-unknown"><span class="badge-dot"></span>Ожидает</span>
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="uptime-strip">
+        {% for b in item.buckets %}
+          <div class="uptime-bar {{ b.status }}" title="{{ b.start[:16] }} · Проверок: {{ b.checks_count }}, сбоев: {{ b.down_count }}"></div>
+        {% endfor %}
+      </div>
+      <div style="display:flex; justify-content:space-between;" class="muted">
+        <span>24 часа назад</span>
+        <span>SLA (по времени): {{ item.sla_24h }}%</span>
+        <span>Сейчас</span>
+      </div>
+    </article>
+  {% endfor %}
+</div>
+{% endblock %}

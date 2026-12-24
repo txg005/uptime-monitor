@@ -1,0 +1,275 @@
+{% extends "base.html" %}
+{% block title %}{{ monitor.name }} — PulseWatch{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+      <h1 class="page-title">{{ monitor.name }}</h1>
+      <span id="detail-status-badge"></span>
+      <span class="badge badge-type">{{ monitor.monitor_type }}</span>
+    </div>
+    <p class="page-subtitle mono">{{ monitor.target }}</p>
+  </div>
+  <div class="toolbar-group">
+    <select id="period-select" onchange="loadDetail()">
+      <option value="24h">За 24 часа</option>
+      <option value="7d">За 7 дней</option>
+      <option value="30d">За 30 дней</option>
+    </select>
+    <button class="btn btn-primary" type="button" onclick="runCheckNow(this)">Проверить сейчас</button>
+    <a id="csv-link" class="btn" href="/api/monitors/{{ monitor.id }}/report.csv?period=24h">Экспорт CSV</a>
+    <a class="btn" href="/">← Назад</a>
+  </div>
+</div>
+
+<section class="kpi-grid">
+  <div class="card">
+    <div class="kpi-label">Доступность (проверки)</div>
+    <div id="m-uptime" class="kpi-value up">—</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">SLA (по времени)</div>
+    <div id="m-sla" class="kpi-value up">—</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">Средний отклик</div>
+    <div id="m-avg-lat" class="kpi-value">—</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">P95 отклик</div>
+    <div id="m-p95-lat" class="kpi-value">—</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">SSL сертификат</div>
+    <div id="m-ssl" class="kpi-value">—</div>
+  </div>
+</section>
+
+<section class="card" style="margin-bottom:18px;">
+  <div class="toolbar" style="margin-bottom:8px;">
+    <strong>Шкала доступности по интервалам</strong>
+    <span id="m-checks-summary" class="muted"></span>
+  </div>
+  <div id="uptime-strip" class="uptime-strip"></div>
+  <div style="display:flex; justify-content:space-between;" class="muted">
+    <span>Начало периода</span>
+    <span>Сейчас</span>
+  </div>
+</section>
+
+<section class="card" style="margin-bottom:18px;">
+  <div class="toolbar" style="margin-bottom:8px;">
+    <strong>График времени отклика (мс)</strong>
+    <span id="latency-range" class="muted"></span>
+  </div>
+  <div class="chart-box">
+    <svg id="latency-svg" class="chart-svg" viewBox="0 0 800 220" preserveAspectRatio="none"></svg>
+  </div>
+</section>
+
+<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(360px, 1fr)); gap:18px;">
+  <section class="card">
+    <h2 style="margin:0 0 12px; font-size:1.05rem;">Последние проверки</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Время</th>
+            <th>Статус</th>
+            <th>Код</th>
+            <th>Задержка</th>
+            <th>Детали</th>
+          </tr>
+        </thead>
+        <tbody id="checks-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2 style="margin:0 0 12px; font-size:1.05rem;">Инциденты сервиса</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Статус</th>
+            <th>Начало</th>
+            <th>Длительность</th>
+            <th>Причина</th>
+          </tr>
+        </thead>
+        <tbody id="mon-incidents-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const MONITOR_ID = {{ monitor.id }};
+
+async function loadDetail() {
+  const period = document.getElementById("period-select").value;
+  document.getElementById("csv-link").href = `/api/monitors/${MONITOR_ID}/report.csv?period=${period}`;
+
+  try {
+    const [monitor, metrics, checks, incidents] = await Promise.all([
+      PulseWatch.apiFetch(`/api/monitors/${MONITOR_ID}`),
+      PulseWatch.apiFetch(`/api/monitors/${MONITOR_ID}/metrics?period=${period}&buckets=30`),
+      PulseWatch.apiFetch(`/api/monitors/${MONITOR_ID}/checks?limit=25`),
+      PulseWatch.apiFetch(`/api/incidents?monitor_id=${MONITOR_ID}&limit=20`),
+    ]);
+
+    document.getElementById("detail-status-badge").innerHTML = PulseWatch.statusBadge(monitor.current_status);
+    document.getElementById("m-uptime").textContent =
+      metrics.uptime_checks_pct !== null ? `${metrics.uptime_checks_pct}%` : "—";
+    document.getElementById("m-sla").textContent = `${metrics.sla_time_pct}%`;
+    document.getElementById("m-avg-lat").textContent =
+      metrics.latency.avg_ms !== null ? `${Math.round(metrics.latency.avg_ms)} мс` : "—";
+    document.getElementById("m-p95-lat").textContent =
+      metrics.latency.p95_ms !== null ? `${Math.round(metrics.latency.p95_ms)} мс` : "—";
+    document.getElementById("m-ssl").textContent =
+      monitor.last_ssl_days_remaining !== null ? `${monitor.last_ssl_days_remaining} дн.` : "N/A";
+
+    document.getElementById("m-checks-summary").textContent =
+      `Всего проверок: ${metrics.total_checks} (UP: ${metrics.up_checks}, DEGRADED: ${metrics.degraded_checks}, DOWN: ${metrics.down_checks})`;
+
+    renderUptimeStrip(metrics.buckets);
+    renderLatencyChart(metrics.buckets, metrics.latency, monitor.latency_threshold_ms);
+    renderChecks(checks);
+    renderIncidents(incidents);
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+function renderUptimeStrip(buckets) {
+  const el = document.getElementById("uptime-strip");
+  el.innerHTML = buckets
+    .map((b) => {
+      const tip = `${PulseWatch.formatTime(b.start)} | Проверок: ${b.checks_count}, Сбоев: ${b.down_count}${b.avg_latency_ms ? `, ${Math.round(b.avg_latency_ms)} мс` : ""}`;
+      return `<div class="uptime-bar ${b.status}" title="${PulseWatch.escapeHtml(tip)}"></div>`;
+    })
+    .join("");
+}
+
+function renderLatencyChart(buckets, latency, thresholdMs) {
+  const svg = document.getElementById("latency-svg");
+  const rangeEl = document.getElementById("latency-range");
+  const points = buckets
+    .map((b, idx) => ({ idx, val: b.avg_latency_ms }))
+    .filter((p) => p.val !== null);
+
+  if (!points.length) {
+    svg.innerHTML = `<text x="400" y="115" text-anchor="middle" fill="#94a3b8" font-size="14">Недостаточно данных о времени отклика за период</text>`;
+    rangeEl.textContent = "";
+    return;
+  }
+
+  const maxVal = Math.max(...points.map((p) => p.val), thresholdMs || 0, 50) * 1.15;
+  rangeEl.textContent = `Min: ${latency.min_ms ?? "—"} мс · Max: ${latency.max_ms ?? "—"} мс`;
+
+  const w = 800;
+  const h = 220;
+  const padL = 48;
+  const padR = 16;
+  const padT = 18;
+  const padB = 26;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const toX = (idx) => padL + (idx / Math.max(1, buckets.length - 1)) * plotW;
+  const toY = (val) => padT + plotH - (val / maxVal) * plotH;
+
+  let gridHtml = "";
+  for (let i = 0; i <= 4; i++) {
+    const val = Math.round((maxVal * i) / 4);
+    const y = toY(val);
+    gridHtml += `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="#263245" stroke-dasharray="3 3" />`;
+    gridHtml += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="#94a3b8" font-size="11">${val}</text>`;
+  }
+
+  if (thresholdMs && thresholdMs <= maxVal) {
+    const ty = toY(thresholdMs);
+    gridHtml += `<line x1="${padL}" y1="${ty}" x2="${w - padR}" y2="${ty}" stroke="#f59e0b" stroke-dasharray="6 4" stroke-width="1.5" />`;
+  }
+
+  const coords = points.map((p) => `${toX(p.idx).toFixed(1)},${toY(p.val).toFixed(1)}`);
+  const areaCoords = [
+    `${toX(points[0].idx).toFixed(1)},${(padT + plotH).toFixed(1)}`,
+    ...coords,
+    `${toX(points[points.length - 1].idx).toFixed(1)},${(padT + plotH).toFixed(1)}`,
+  ];
+
+  const dots = points
+    .map(
+      (p) =>
+        `<circle cx="${toX(p.idx).toFixed(1)}" cy="${toY(p.val).toFixed(1)}" r="3.5" fill="#38bdf8"><title>${Math.round(p.val)} мс</title></circle>`
+    )
+    .join("");
+
+  svg.innerHTML = `
+    ${gridHtml}
+    <polygon points="${areaCoords.join(" ")}" fill="rgba(56, 189, 248, 0.14)" />
+    <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${coords.join(" ")}" />
+    ${dots}
+  `;
+}
+
+function renderChecks(checks) {
+  const tbody = document.getElementById("checks-tbody");
+  if (!checks.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">Проверок ещё не было</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = checks
+    .map(
+      (c) => `
+      <tr>
+        <td class="muted">${PulseWatch.formatTime(c.checked_at)}</td>
+        <td>${PulseWatch.statusBadge(c.status)}</td>
+        <td class="mono">${c.status_code ?? "—"}</td>
+        <td class="num">${c.response_time_ms !== null ? Math.round(c.response_time_ms) + " мс" : "—"}</td>
+        <td class="muted">${PulseWatch.escapeHtml(c.error_message || "OK")}</td>
+      </tr>`
+    )
+    .join("");
+}
+
+function renderIncidents(incidents) {
+  const tbody = document.getElementById("mon-incidents-tbody");
+  if (!incidents.length) {
+    tbody.innerHTML = `<tr><td colspan="4" class="empty-state">Инциденты не зафиксированы</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = incidents
+    .map(
+      (i) => `
+      <tr>
+        <td>${PulseWatch.statusBadge(i.status)}</td>
+        <td class="muted">${PulseWatch.formatTime(i.started_at)}</td>
+        <td class="num">${PulseWatch.formatDuration(i.duration_seconds)}</td>
+        <td>${PulseWatch.escapeHtml(i.cause)}</td>
+      </tr>`
+    )
+    .join("");
+}
+
+async function runCheckNow(btn) {
+  btn.disabled = true;
+  try {
+    await PulseWatch.apiFetch(`/api/monitors/${MONITOR_ID}/check`, { method: "POST" });
+    PulseWatch.showToast("Проверка выполнена");
+    await loadDetail();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+loadDetail();
+</script>
+{% endblock %}

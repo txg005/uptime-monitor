@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Вход — PulseWatch{% endblock %}
+
+{% block content %}
+<div class="login-shell">
+  <div class="card login-card">
+    <h1 class="page-title" style="font-size:1.35rem; margin-bottom:6px;">Вход в панель управления</h1>
+    <p class="page-subtitle" style="margin-bottom:18px;">Система мониторинга доступности веб-сервисов</p>
+
+    {% if error %}
+      <div class="form-error visible">{{ error }}</div>
+    {% endif %}
+
+    <form method="post" action="/login" style="display:flex; flex-direction:column; gap:12px;">
+      <div class="form-field">
+        <label for="username">Имя пользователя</label>
+        <input id="username" name="username" type="text" required autocomplete="username" placeholder="admin" />
+      </div>
+      <div class="form-field">
+        <label for="password">Пароль</label>
+        <input id="password" name="password" type="password" required autocomplete="current-password" />
+      </div>
+      <button class="btn btn-primary" type="submit" style="margin-top:6px;">Войти</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

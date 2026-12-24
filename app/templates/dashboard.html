@@ -1,0 +1,413 @@
+{% extends "base.html" %}
+{% block title %}Обзор сервисов — PulseWatch{% endblock %}
+
+{% block topbar_extra %}
+<span id="sse-indicator" class="live-pill">Подключение...</span>
+{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Мониторинг веб-сервисов</h1>
+    <p class="page-subtitle">Оперативный контроль доступности, задержки отклика и срока действия SSL-сертификатов</p>
+  </div>
+  <div class="toolbar-group">
+    <a class="btn" href="/api/reports/summary.csv?period=24h">Экспорт SLA (CSV)</a>
+    <button class="btn btn-primary" type="button" onclick="openMonitorModal()">+ Добавить сервис</button>
+  </div>
+</div>
+
+<section class="kpi-grid" aria-label="Сводные показатели">
+  <div class="card">
+    <div class="kpi-label">Всего мониторов</div>
+    <div id="kpi-total" class="kpi-value">—</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">Доступны (UP)</div>
+    <div id="kpi-up" class="kpi-value up">—</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">Проблемы (DOWN / DEGRADED)</div>
+    <div id="kpi-issues" class="kpi-value down">—</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">Открытые инциденты</div>
+    <div id="kpi-incidents" class="kpi-value">—</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">Средний Uptime (24ч)</div>
+    <div id="kpi-uptime" class="kpi-value up">—</div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="toolbar">
+    <div class="toolbar-group">
+      <input id="search-input" type="search" placeholder="Поиск по имени или адресу..." oninput="renderMonitors()" />
+      <select id="status-filter" onchange="renderMonitors()">
+        <option value="all">Все статусы</option>
+        <option value="up">Работают</option>
+        <option value="issues">Сбой / Деградация</option>
+        <option value="paused">На паузе</option>
+      </select>
+    </div>
+    <button class="btn btn-sm" type="button" onclick="loadDashboard()">Обновить</button>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Статус</th>
+          <th>Сервис</th>
+          <th>Тип</th>
+          <th>Отклик</th>
+          <th>Uptime 24ч</th>
+          <th>Последняя проверка</th>
+          <th>Действия</th>
+        </tr>
+      </thead>
+      <tbody id="monitors-tbody">
+        <tr><td colspan="7" class="empty-state">Загрузка данных...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- Create/Edit Monitor Modal -->
+<div id="monitor-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal">
+    <div class="modal-header">
+      <h2 id="modal-title" class="modal-title">Новый монитор</h2>
+      <button class="btn btn-sm" type="button" onclick="closeMonitorModal()">Закрыть</button>
+    </div>
+    <div id="monitor-form-error" class="form-error"></div>
+    <form id="monitor-form" onsubmit="saveMonitor(event)">
+      <input type="hidden" id="mon-id" />
+      <div class="form-grid">
+        <div class="form-field">
+          <label for="mon-name">Название сервиса *</label>
+          <input id="mon-name" required maxlength="120" placeholder="Например: Основной API" />
+        </div>
+        <div class="form-field">
+          <label for="mon-type">Тип проверки</label>
+          <select id="mon-type" onchange="toggleTypeFields()">
+            <option value="http">HTTP / HTTPS</option>
+            <option value="tcp">TCP-порт</option>
+          </select>
+        </div>
+        <div class="form-field full">
+          <label for="mon-target" id="mon-target-label">URL адрес *</label>
+          <input id="mon-target" required maxlength="512" placeholder="https://example.com/health" />
+        </div>
+
+        <div class="form-field http-only">
+          <label for="mon-method">HTTP-метод</label>
+          <select id="mon-method">
+            <option value="GET">GET</option>
+            <option value="HEAD">HEAD</option>
+            <option value="POST">POST</option>
+          </select>
+        </div>
+        <div class="form-field http-only">
+          <label for="mon-keyword">Ожидаемое слово в теле (опц.)</label>
+          <input id="mon-keyword" maxlength="256" placeholder="ok" />
+        </div>
+        <div class="form-field http-only">
+          <label for="mon-code-min">Мин. HTTP код</label>
+          <input id="mon-code-min" type="number" min="100" max="599" value="200" />
+        </div>
+        <div class="form-field http-only">
+          <label for="mon-code-max">Макс. HTTP код</label>
+          <input id="mon-code-max" type="number" min="100" max="599" value="299" />
+        </div>
+
+        <div class="form-field">
+          <label for="mon-interval">Интервал опроса (сек)</label>
+          <input id="mon-interval" type="number" min="10" max="3600" value="60" />
+        </div>
+        <div class="form-field">
+          <label for="mon-timeout">Таймаут (сек)</label>
+          <input id="mon-timeout" type="number" step="0.5" min="1" max="60" value="10" />
+        </div>
+        <div class="form-field">
+          <label for="mon-latency">Порог деградации (мс, опц.)</label>
+          <input id="mon-latency" type="number" min="50" max="60000" placeholder="1000" />
+        </div>
+        <div class="form-field">
+          <label for="mon-failures">Сбоев до инцидента</label>
+          <input id="mon-failures" type="number" min="1" max="10" value="2" />
+        </div>
+
+        <div class="form-field http-only">
+          <label for="mon-ssl-days">Предупреждать об SSL за (дн.)</label>
+          <input id="mon-ssl-days" type="number" min="1" max="90" value="14" />
+        </div>
+        <div class="form-field http-only" style="justify-content:flex-end;">
+          <label class="checkbox-row">
+            <input id="mon-check-ssl" type="checkbox" checked />
+            <span>Проверять SSL-сертификат</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn" type="button" onclick="closeMonitorModal()">Отмена</button>
+        <button class="btn btn-primary" type="submit" id="mon-submit-btn">Сохранить</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let monitorsCache = [];
+
+async function loadDashboard() {
+  try {
+    const [summary, monitors] = await Promise.all([
+      PulseWatch.apiFetch("/api/summary"),
+      PulseWatch.apiFetch("/api/monitors"),
+    ]);
+    monitorsCache = monitors;
+    document.getElementById("kpi-total").textContent = summary.total;
+    document.getElementById("kpi-up").textContent = summary.up;
+    const issues = summary.down + summary.degraded;
+    const issuesEl = document.getElementById("kpi-issues");
+    issuesEl.textContent = issues;
+    issuesEl.className = "kpi-value " + (summary.down > 0 ? "down" : summary.degraded > 0 ? "degraded" : "up");
+
+    const incEl = document.getElementById("kpi-incidents");
+    incEl.textContent = summary.open_incidents;
+    incEl.className = "kpi-value " + (summary.open_incidents > 0 ? "down" : "");
+
+    document.getElementById("kpi-uptime").textContent =
+      summary.avg_uptime_24h !== null ? `${summary.avg_uptime_24h}%` : "—";
+
+    renderMonitors();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+function renderMonitors() {
+  const tbody = document.getElementById("monitors-tbody");
+  const query = document.getElementById("search-input").value.trim().toLowerCase();
+  const filter = document.getElementById("status-filter").value;
+
+  const filtered = monitorsCache.filter((m) => {
+    const matchesText =
+      !query || m.name.toLowerCase().includes(query) || m.target.toLowerCase().includes(query);
+    if (!matchesText) return false;
+    if (filter === "up") return m.current_status === "up";
+    if (filter === "issues") return m.current_status === "down" || m.current_status === "degraded";
+    if (filter === "paused") return !m.is_active || m.current_status === "paused";
+    return true;
+  });
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Мониторы не найдены. Добавьте первый веб-сервис для отслеживания.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered
+    .map((m) => {
+      const sslHtml =
+        m.last_ssl_days_remaining !== null
+          ? `<div class="ssl-chip ${m.last_ssl_days_remaining <= m.ssl_warn_days ? "warn" : ""}">SSL: ${m.last_ssl_days_remaining} дн.</div>`
+          : "";
+      const errHtml = m.last_error
+        ? `<div class="muted" style="color:#fca5a5; font-size:0.78rem; margin-top:3px;">${PulseWatch.escapeHtml(m.last_error)}</div>`
+        : "";
+      const lat = m.last_response_time_ms !== null ? `${Math.round(m.last_response_time_ms)} мс` : "—";
+      const up24 = m.uptime_24h !== null ? `${m.uptime_24h}%` : "—";
+      return `
+        <tr>
+          <td>${PulseWatch.statusBadge(m.current_status)}</td>
+          <td>
+            <a href="/monitors/${m.id}" style="font-weight:600; color:var(--text);">${PulseWatch.escapeHtml(m.name)}</a>
+            <div class="mono muted">${PulseWatch.escapeHtml(m.target)}</div>
+            ${sslHtml}${errHtml}
+          </td>
+          <td><span class="badge badge-type">${PulseWatch.escapeHtml(m.monitor_type)}</span></td>
+          <td class="num">${lat}</td>
+          <td class="num">${up24}</td>
+          <td class="muted">${PulseWatch.formatTime(m.last_checked_at)}</td>
+          <td>
+            <div class="actions-cell">
+              <button class="btn btn-sm" type="button" onclick="checkNow(${m.id}, this)">Проверить</button>
+              <button class="btn btn-sm" type="button" onclick="toggleMonitor(${m.id})">${m.is_active ? "Пауза" : "Запуск"}</button>
+              <button class="btn btn-sm" type="button" onclick="openMonitorModal(${m.id})">Изм.</button>
+              <button class="btn btn-sm btn-danger" type="button" onclick="deleteMonitor(${m.id})">Удалить</button>
+            </div>
+          </td>
+        </tr>`;
+    })
+    .join("");
+}
+
+function toggleTypeFields() {
+  const isHttp = document.getElementById("mon-type").value === "http";
+  document.querySelectorAll(".http-only").forEach((el) => {
+    el.style.display = isHttp ? "flex" : "none";
+  });
+  document.getElementById("mon-target-label").textContent = isHttp
+    ? "URL адрес *"
+    : "Хост и порт (host:port) *";
+  document.getElementById("mon-target").placeholder = isHttp
+    ? "https://example.com/health"
+    : "127.0.0.1:5432";
+}
+
+function openMonitorModal(monitorId = null) {
+  const errBox = document.getElementById("monitor-form-error");
+  errBox.classList.remove("visible");
+  errBox.textContent = "";
+
+  const form = document.getElementById("monitor-form");
+  form.reset();
+  document.getElementById("mon-id").value = monitorId || "";
+
+  if (monitorId) {
+    const mon = monitorsCache.find((x) => x.id === monitorId);
+    if (!mon) return;
+    document.getElementById("modal-title").textContent = "Редактировать монитор";
+    document.getElementById("mon-name").value = mon.name;
+    document.getElementById("mon-type").value = mon.monitor_type;
+    document.getElementById("mon-target").value = mon.target;
+    document.getElementById("mon-method").value = mon.http_method;
+    document.getElementById("mon-keyword").value = mon.keyword || "";
+    document.getElementById("mon-code-min").value = mon.expected_status_min;
+    document.getElementById("mon-code-max").value = mon.expected_status_max;
+    document.getElementById("mon-interval").value = mon.interval_seconds;
+    document.getElementById("mon-timeout").value = mon.timeout_seconds;
+    document.getElementById("mon-latency").value = mon.latency_threshold_ms || "";
+    document.getElementById("mon-failures").value = mon.failure_threshold;
+    document.getElementById("mon-ssl-days").value = mon.ssl_warn_days;
+    document.getElementById("mon-check-ssl").checked = mon.check_ssl;
+  } else {
+    document.getElementById("modal-title").textContent = "Новый монитор";
+    document.getElementById("mon-type").value = "http";
+    document.getElementById("mon-check-ssl").checked = true;
+  }
+  toggleTypeFields();
+  document.getElementById("monitor-modal").classList.add("open");
+}
+
+function closeMonitorModal() {
+  document.getElementById("monitor-modal").classList.remove("open");
+}
+
+async function saveMonitor(event) {
+  event.preventDefault();
+  const errBox = document.getElementById("monitor-form-error");
+  errBox.classList.remove("visible");
+
+  const id = document.getElementById("mon-id").value;
+  const latRaw = document.getElementById("mon-latency").value.trim();
+  const keywordRaw = document.getElementById("mon-keyword").value.trim();
+  const payload = {
+    name: document.getElementById("mon-name").value.trim(),
+    monitor_type: document.getElementById("mon-type").value,
+    target: document.getElementById("mon-target").value.trim(),
+    http_method: document.getElementById("mon-method").value,
+    keyword: keywordRaw || null,
+    expected_status_min: Number(document.getElementById("mon-code-min").value),
+    expected_status_max: Number(document.getElementById("mon-code-max").value),
+    interval_seconds: Number(document.getElementById("mon-interval").value),
+    timeout_seconds: Number(document.getElementById("mon-timeout").value),
+    latency_threshold_ms: latRaw ? Number(latRaw) : null,
+    failure_threshold: Number(document.getElementById("mon-failures").value),
+    ssl_warn_days: Number(document.getElementById("mon-ssl-days").value),
+    check_ssl: document.getElementById("mon-check-ssl").checked,
+  };
+
+  try {
+    if (id) {
+      await PulseWatch.apiFetch(`/api/monitors/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      PulseWatch.showToast("Монитор обновлён");
+    } else {
+      await PulseWatch.apiFetch("/api/monitors", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      PulseWatch.showToast("Монитор добавлен");
+    }
+    closeMonitorModal();
+    await loadDashboard();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.add("visible");
+  }
+}
+
+async function checkNow(id, btn) {
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "...";
+  try {
+    const res = await PulseWatch.apiFetch(`/api/monitors/${id}/check`, { method: "POST" });
+    PulseWatch.showToast(`Проверка завершена: ${res.check.status.toUpperCase()}`);
+    await loadDashboard();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+  }
+}
+
+async function toggleMonitor(id) {
+  try {
+    await PulseWatch.apiFetch(`/api/monitors/${id}/toggle`, { method: "POST" });
+    await loadDashboard();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+async function deleteMonitor(id) {
+  const mon = monitorsCache.find((x) => x.id === id);
+  const name = mon ? mon.name : `#${id}`;
+  if (!confirm(`Удалить монитор "${name}" и всю историю проверок?`)) return;
+  try {
+    await PulseWatch.apiFetch(`/api/monitors/${id}`, { method: "DELETE" });
+    PulseWatch.showToast("Монитор удалён");
+    await loadDashboard();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+function connectSSE() {
+  const indicator = document.getElementById("sse-indicator");
+  const source = new EventSource("/api/events");
+  source.onopen = () => {
+    indicator.textContent = "Live SSE";
+    indicator.classList.add("connected");
+  };
+  source.onmessage = (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      if (payload.type === "monitor_updated") {
+        loadDashboard();
+      }
+    } catch {
+      // ignore keepalive parse
+    }
+  };
+  source.onerror = () => {
+    indicator.textContent = "Переподключение...";
+    indicator.classList.remove("connected");
+  };
+}
+
+loadDashboard();
+connectSSE();
+setInterval(loadDashboard, 15000);
+</script>
+{% endblock %}

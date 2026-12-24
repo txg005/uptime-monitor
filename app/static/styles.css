@@ -348,6 +348,7 @@ tbody tr:hover {
 .badge-up { background: var(--up-bg); color: var(--up); }
 .badge-degraded { background: var(--degraded-bg); color: var(--degraded); }
 .badge-down { background: var(--down-bg); color: var(--down); }
+.badge-maintenance { background: rgba(167, 139, 250, 0.16); color: #a78bfa; }
 .badge-paused, .badge-unknown { background: var(--paused-bg); color: var(--paused); }
 .badge-open { background: var(--down-bg); color: var(--down); }
 .badge-resolved { background: var(--up-bg); color: var(--up); }

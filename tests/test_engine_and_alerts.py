@@ -1,9 +1,10 @@
 import json
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
 
-from app.models import AlertChannel, AlertLog, Incident, Monitor
+from app.models import AlertChannel, AlertLog, Incident, Monitor, utc_now
 from app.services.checker import ProbeOutcome
 from app.services.monitor_engine import EventBroadcaster, record_check_result
 
@@ -118,3 +119,40 @@ async def test_ssl_warning_deduplicated_within_24h(test_app):
         ).all()
         assert len(ssl_logs) == 1
         assert monitor.last_ssl_days_remaining == 5
+
+
+@pytest.mark.asyncio
+async def test_maintenance_window_suppresses_incidents_and_alerts(test_app):
+    session_factory = test_app.state.session_factory
+    async with session_factory() as session:
+        monitor = Monitor(
+            name="Planned Upgrade API",
+            monitor_type="http",
+            target="https://upgrade.example.com",
+            failure_threshold=1,
+            maintenance_until=utc_now() + timedelta(minutes=30),
+        )
+        session.add(monitor)
+        await session.commit()
+        await session.refresh(monitor)
+
+        await record_check_result(
+            session,
+            monitor,
+            ProbeOutcome(status="down", status_code=503, error_message="Deploy restart"),
+        )
+        assert monitor.current_status == "maintenance"
+        assert monitor.consecutive_failures == 0
+        assert (await session.scalars(select(Incident))).all() == []
+
+        # Once maintenance window expires, failure opens an incident normally
+        monitor.maintenance_until = utc_now() - timedelta(seconds=1)
+        await record_check_result(
+            session,
+            monitor,
+            ProbeOutcome(status="down", status_code=503, error_message="Real outage"),
+        )
+        assert monitor.current_status == "down"
+        assert monitor.maintenance_until is None
+        incidents = (await session.scalars(select(Incident))).all()
+        assert len(incidents) == 1

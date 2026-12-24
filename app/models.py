@@ -74,6 +74,11 @@ class Monitor(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     current_status: Mapped[str] = mapped_column(String(16), default="unknown", nullable=False)
     consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    push_token: Mapped[str | None] = mapped_column(
+        String(64), unique=True, nullable=True, index=True
+    )
+    custom_headers_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    maintenance_until: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     last_checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     last_ssl_warn_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)

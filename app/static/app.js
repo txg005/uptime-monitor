@@ -78,6 +78,7 @@ window.PulseWatch = {
       up: "Работает",
       degraded: "Деградация",
       down: "Недоступен",
+      maintenance: "Техработы",
       paused: "Пауза",
       unknown: "Ожидает",
       open: "Открыт",

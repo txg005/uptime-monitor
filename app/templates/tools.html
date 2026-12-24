@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% block title %}Диагностика сети — PulseWatch{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Быстрая диагностика веб-сервиса</h1>
+    <p class="page-subtitle">Мгновенная проверка DNS-резолвинга, HTTP-ответа и параметров X.509 SSL/TLS-сертификата без добавления в мониторинг</p>
+  </div>
+</div>
+
+<section class="card" style="margin-bottom:20px;">
+  <form onsubmit="runDiag(event)" style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+    <input id="diag-target" type="text" required style="flex:1; min-width:260px;" placeholder="https://example.com или example.com или 1.1.1.1:443" />
+    <button id="diag-btn" class="btn btn-primary" type="submit">Запустить диагностику</button>
+  </form>
+  <div id="diag-error" class="form-error" style="margin-top:12px;"></div>
+</section>
+
+<div id="diag-results" style="display:none; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:16px;">
+  <section class="card">
+    <h2 style="margin:0 0 12px; font-size:1.05rem;">DNS-резолвинг</h2>
+    <div id="diag-dns"></div>
+  </section>
+
+  <section class="card">
+    <h2 style="margin:0 0 12px; font-size:1.05rem;">HTTP / HTTPS ответ</h2>
+    <div id="diag-http"></div>
+  </section>
+
+  <section class="card">
+    <h2 style="margin:0 0 12px; font-size:1.05rem;">SSL / TLS сертификат</h2>
+    <div id="diag-tls"></div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function runDiag(event) {
+  event.preventDefault();
+  const target = document.getElementById("diag-target").value.trim();
+  const btn = document.getElementById("diag-btn");
+  const errBox = document.getElementById("diag-error");
+  errBox.classList.remove("visible");
+
+  btn.disabled = true;
+  btn.textContent = "Проверка...";
+
+  try {
+    const data = await PulseWatch.apiFetch("/api/diagnose", {
+      method: "POST",
+      body: JSON.stringify({ target, timeout_seconds: 8.0 }),
+    });
+    renderDiagResults(data);
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.add("visible");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Запустить диагностику";
+  }
+}
+
+function kvRow(label, val, isMono = false) {
+  const esc = PulseWatch.escapeHtml(val ?? "—");
+  return `<div style="display:flex; justify-content:space-between; gap:10px; padding:7px 0; border-bottom:1px solid var(--border); font-size:0.88rem;">
+    <span class="muted">${PulseWatch.escapeHtml(label)}</span>
+    <span class="${isMono ? "mono" : ""}" style="text-align:right; word-break:break-all;">${esc}</span>
+  </div>`;
+}
+
+function renderDiagResults(data) {
+  document.getElementById("diag-results").style.display = "grid";
+
+  const d = data.dns || {};
+  document.getElementById("diag-dns").innerHTML = d.error
+    ? `<div style="color:#fca5a5;">${PulseWatch.escapeHtml(d.error)}</div>`
+    : [
+        kvRow("Хост", d.host, true),
+        kvRow("Время резолвинга", d.latency_ms !== null ? `${d.latency_ms} мс` : "—"),
+        kvRow("IP-адреса", (d.ips || []).join(", ") || "—", true),
+      ].join("");
+
+  const h = data.http;
+  document.getElementById("diag-http").innerHTML = !h
+    ? `<div class="muted">Не применимо для указанного порта</div>`
+    : h.error
+      ? `<div style="color:#fca5a5;">${PulseWatch.escapeHtml(h.error)}</div>`
+      : [
+          kvRow("HTTP-код", h.status_code, true),
+          kvRow("Время ответа", h.latency_ms !== null ? `${h.latency_ms} мс` : "—"),
+          kvRow("Итоговый URL", h.final_url, true),
+          kvRow("Server", h.server || "—", true),
+          kvRow("Content-Type", h.content_type || "—", true),
+        ].join("");
+
+  const t = data.tls;
+  document.getElementById("diag-tls").innerHTML = !t
+    ? `<div class="muted">TLS не используется</div>`
+    : t.error
+      ? `<div style="color:#fca5a5;">${PulseWatch.escapeHtml(t.error)}</div>`
+      : [
+          kvRow("Субъект (CN)", t.subject_cn, true),
+          kvRow("Издатель", t.issuer),
+          kvRow("Осталось дней", t.days_remaining),
+          kvRow("Действует с", PulseWatch.formatTime(t.valid_from)),
+          kvRow("Истекает", PulseWatch.formatTime(t.valid_until)),
+          kvRow("SAN-домены", (t.san || []).join(", ") || "—", true),
+        ].join("");
+}
+</script>
+{% endblock %}

@@ -57,6 +57,8 @@
             <span class="badge badge-degraded"><span class="badge-dot"></span>Деградация</span>
           {% elif mon.current_status == 'down' %}
             <span class="badge badge-down"><span class="badge-dot"></span>Недоступен</span>
+          {% elif mon.current_status == 'maintenance' %}
+            <span class="badge badge-maintenance"><span class="badge-dot"></span>Техработы</span>
           {% else %}
             <span class="badge badge-unknown"><span class="badge-dot"></span>Ожидает</span>
           {% endif %}
@@ -76,4 +78,22 @@
     </article>
   {% endfor %}
 </div>
+
+<section class="card" style="margin-top:22px;">
+  <h2 style="margin:0 0 12px; font-size:1.05rem;">Недавние инциденты (за 7 дней)</h2>
+  {% if not recent_incidents %}
+    <div class="muted">За последние 7 дней завершённых инцидентов не зарегистрировано.</div>
+  {% else %}
+    {% for inc, mon_name in recent_incidents %}
+      <div style="padding:10px 0; border-top:1px solid var(--border); display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+        <div>
+          <strong>{{ mon_name }}</strong> — {{ inc.cause }}
+        </div>
+        <div class="muted num">
+          {{ inc.started_at.strftime('%d.%m %H:%M UTC') }} · длительность {{ inc.duration_seconds or 0 }} с
+        </div>
+      </div>
+    {% endfor %}
+  {% endif %}
+</section>
 {% endblock %}

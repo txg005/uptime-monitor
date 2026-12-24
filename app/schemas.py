@@ -4,9 +4,9 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-MonitorType = Literal["http", "tcp"]
+MonitorType = Literal["http", "tcp", "dns", "push"]
 HttpMethod = Literal["GET", "HEAD", "POST"]
-MonitorStatus = Literal["unknown", "up", "degraded", "down", "paused"]
+MonitorStatus = Literal["unknown", "up", "degraded", "down", "paused", "maintenance"]
 ChannelType = Literal["webhook", "telegram"]
 PeriodType = Literal["24h", "7d", "30d"]
 
@@ -38,11 +38,12 @@ def parse_tcp_target(target: str) -> tuple[str, int]:
 class MonitorBase(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     monitor_type: MonitorType = "http"
-    target: str = Field(min_length=1, max_length=512)
+    target: str = Field(default="heartbeat", min_length=1, max_length=512)
     http_method: HttpMethod = "GET"
     expected_status_min: int = Field(default=200, ge=100, le=599)
     expected_status_max: int = Field(default=299, ge=100, le=599)
     keyword: str | None = Field(default=None, max_length=256)
+    custom_headers: dict[str, str] | None = None
     interval_seconds: int = Field(default=60, ge=10, le=3600)
     timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
     latency_threshold_ms: int | None = Field(default=None, ge=50, le=60000)
@@ -57,6 +58,13 @@ class MonitorBase(BaseModel):
         self.target = self.target.strip()
         if self.keyword is not None:
             self.keyword = self.keyword.strip() or None
+        if self.custom_headers is not None:
+            cleaned = {
+                str(k).strip(): str(v).strip()
+                for k, v in self.custom_headers.items()
+                if str(k).strip()
+            }
+            self.custom_headers = cleaned or None
 
         if self.expected_status_min > self.expected_status_max:
             raise ValueError("expected_status_min cannot exceed expected_status_max")
@@ -65,8 +73,11 @@ class MonitorBase(BaseModel):
             parsed = urlparse(self.target)
             if parsed.scheme not in ("http", "https") or not parsed.netloc:
                 raise ValueError("HTTP target must be a valid http:// or https:// URL")
-        else:
+        elif self.monitor_type == "tcp":
             parse_tcp_target(self.target)
+        elif self.monitor_type == "dns":
+            if "://" in self.target or "/" in self.target or " " in self.target:
+                raise ValueError("DNS target must be a hostname (e.g. example.com)")
         return self
 
 
@@ -82,6 +93,7 @@ class MonitorUpdate(BaseModel):
     expected_status_min: int | None = Field(default=None, ge=100, le=599)
     expected_status_max: int | None = Field(default=None, ge=100, le=599)
     keyword: str | None = Field(default=None, max_length=256)
+    custom_headers: dict[str, str] | None = None
     interval_seconds: int | None = Field(default=None, ge=10, le=3600)
     timeout_seconds: float | None = Field(default=None, ge=1.0, le=60.0)
     latency_threshold_ms: int | None = Field(default=None, ge=50, le=60000)
@@ -97,6 +109,8 @@ class MonitorRead(MonitorBase):
     id: int
     current_status: str
     consecutive_failures: int
+    push_token: str | None = None
+    maintenance_until: datetime | None = None
     last_checked_at: datetime | None
     last_ssl_days_remaining: int | None
     last_response_time_ms: float | None
@@ -104,6 +118,15 @@ class MonitorRead(MonitorBase):
     created_at: datetime
     updated_at: datetime
     uptime_24h: float | None = None
+
+
+class MaintenanceRequest(BaseModel):
+    minutes: int = Field(ge=0, le=10080)
+
+
+class DiagnoseRequest(BaseModel):
+    target: str = Field(min_length=1, max_length=512)
+    timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
 
 
 class CheckResultRead(BaseModel):

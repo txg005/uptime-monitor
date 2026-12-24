@@ -79,13 +79,20 @@ async def record_check_result(
         monitor.last_ssl_days_remaining = outcome.ssl_days_remaining
     monitor.last_error = outcome.error_message
 
+    if monitor.maintenance_until is not None and monitor.maintenance_until <= now:
+        monitor.maintenance_until = None
+    in_maintenance = monitor.maintenance_until is not None and monitor.maintenance_until > now
+
     open_incident = await session.scalar(
         select(Incident)
         .where(Incident.monitor_id == monitor.id, Incident.status == "open")
         .order_by(Incident.started_at.desc())
     )
 
-    if outcome.status == "down":
+    if in_maintenance:
+        monitor.consecutive_failures = 0
+        monitor.current_status = "maintenance"
+    elif outcome.status == "down":
         monitor.consecutive_failures += 1
         if monitor.consecutive_failures >= monitor.failure_threshold:
             monitor.current_status = "down"
@@ -186,6 +193,7 @@ async def run_single_check(
             expected_status_min=monitor.expected_status_min,
             expected_status_max=monitor.expected_status_max,
             keyword=monitor.keyword,
+            custom_headers_json=monitor.custom_headers_json,
             interval_seconds=monitor.interval_seconds,
             timeout_seconds=monitor.timeout_seconds,
             latency_threshold_ms=monitor.latency_threshold_ms,
@@ -209,6 +217,27 @@ async def run_single_check(
                 outcome=outcome,
                 broadcaster=broadcaster,
                 alert_client=http_client,
+            )
+            return monitor, check
+
+
+async def record_push_heartbeat(
+    session_factory: async_sessionmaker[AsyncSession],
+    push_token: str,
+    broadcaster: EventBroadcaster | None = None,
+) -> tuple[Monitor, CheckResult] | None:
+    async with _get_write_lock(session_factory):
+        async with session_factory() as session:
+            monitor = await session.scalar(
+                select(Monitor).where(Monitor.push_token == push_token)
+            )
+            if monitor is None or not monitor.is_active:
+                return None
+            check = await record_check_result(
+                session=session,
+                monitor=monitor,
+                outcome=ProbeOutcome(status="up", response_time_ms=0.0),
+                broadcaster=broadcaster,
             )
             return monitor, check
 
@@ -284,6 +313,18 @@ class MonitorScheduler:
         for monitor in monitors:
             if monitor.id in self._in_flight:
                 continue
+
+            if monitor.monitor_type == "push":
+                ref_time = monitor.last_checked_at or monitor.created_at
+                if (now - ref_time).total_seconds() >= monitor.interval_seconds:
+                    self._in_flight.add(monitor.id)
+                    task = asyncio.create_task(
+                        self._mark_push_missed(monitor.id, monitor.interval_seconds)
+                    )
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
+                continue
+
             is_due = (
                 monitor.last_checked_at is None
                 or (now - monitor.last_checked_at).total_seconds() >= monitor.interval_seconds
@@ -295,6 +336,31 @@ class MonitorScheduler:
             task = asyncio.create_task(self._run_guarded(monitor.id))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
+
+    async def _mark_push_missed(self, monitor_id: int, interval_seconds: int) -> None:
+        try:
+            async with _get_write_lock(self.session_factory):
+                async with self.session_factory() as session:
+                    monitor = await session.get(Monitor, monitor_id)
+                    if monitor is None or not monitor.is_active:
+                        return
+                    outcome = ProbeOutcome(
+                        status="down",
+                        error_message=f"Heartbeat missed (expected every {interval_seconds}s)",
+                    )
+                    await record_check_result(
+                        session=session,
+                        monitor=monitor,
+                        outcome=outcome,
+                        broadcaster=self.broadcaster,
+                        alert_client=self._http_client,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Push timeout evaluation failed for monitor_id=%s", monitor_id)
+        finally:
+            self._in_flight.discard(monitor_id)
 
     async def _run_guarded(self, monitor_id: int) -> None:
         try:

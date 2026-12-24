@@ -272,6 +272,80 @@ async def test_summary_checks_telegram_form_login_and_seed(
 
 
 @pytest.mark.asyncio
+async def test_push_heartbeat_maintenance_headers_and_diagnostics(
+    client, auth_client, local_http_server
+):
+    # Create monitor with masked custom header
+    http_mon = await auth_client.post(
+        "/api/monitors",
+        json={
+            "name": "Authed API",
+            "monitor_type": "http",
+            "target": f"{local_http_server['base_url']}/auth-header",
+            "custom_headers": {"X-Api-Key": "secret-42"},
+            "check_ssl": False,
+        },
+    )
+    assert http_mon.status_code == 201
+    assert http_mon.json()["custom_headers"]["X-Api-Key"] == "***"
+    http_check = await auth_client.post(f"/api/monitors/{http_mon.json()['id']}/check")
+    assert http_check.status_code == 200
+    assert http_check.json()["check"]["status"] == "up"
+
+    # Push / Heartbeat monitor
+    push_mon = await auth_client.post(
+        "/api/monitors",
+        json={
+            "name": "Nightly Backup Cron",
+            "monitor_type": "push",
+            "interval_seconds": 300,
+        },
+    )
+    assert push_mon.status_code == 201
+    push_id = push_mon.json()["id"]
+    token = push_mon.json()["push_token"]
+    assert token
+
+    # Manual active check is rejected for passive push monitor
+    bad_manual = await auth_client.post(f"/api/monitors/{push_id}/check")
+    assert bad_manual.status_code == 400
+
+    # Anonymous cron heartbeat sets status to UP
+    hb = await client.post(f"/api/push/{token}")
+    assert hb.status_code == 200
+    assert hb.json()["status"] == "up"
+
+    # Maintenance toggle & public status page
+    maint = await auth_client.post(
+        f"/api/monitors/{push_id}/maintenance", json={"minutes": 45}
+    )
+    assert maint.status_code == 200
+    assert maint.json()["current_status"] == "maintenance"
+
+    pub_status = await client.get("/api/status")
+    assert pub_status.status_code == 200
+    assert pub_status.json()["overall_status"] == "operational"
+
+    clear_maint = await auth_client.post(
+        f"/api/monitors/{push_id}/maintenance", json={"minutes": 0}
+    )
+    assert clear_maint.status_code == 200
+    assert clear_maint.json()["maintenance_until"] is None
+
+    # Diagnostics endpoint & /tools page
+    diag = await auth_client.post(
+        "/api/diagnose",
+        json={"target": f"{local_http_server['base_url']}/ok"},
+    )
+    assert diag.status_code == 200
+    assert diag.json()["http"]["status_code"] == 200
+
+    tools_html = await auth_client.get("/tools")
+    assert tools_html.status_code == 200
+    assert "Диагностика" in tools_html.text
+
+
+@pytest.mark.asyncio
 async def test_background_scheduler_executes_checks(tmp_path: Path, local_http_server):
     settings = Settings(
         database_url=f"sqlite+aiosqlite:///{(tmp_path / 'sched.db').as_posix()}",

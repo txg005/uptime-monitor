@@ -18,6 +18,7 @@
         {% if user %}
           <a class="nav-link {{ 'active' if active_page == 'dashboard' else '' }}" href="/">Обзор</a>
           <a class="nav-link {{ 'active' if active_page == 'incidents' else '' }}" href="/incidents">Инциденты</a>
+          <a class="nav-link {{ 'active' if active_page == 'tools' else '' }}" href="/tools">Диагностика</a>
           <a class="nav-link {{ 'active' if active_page == 'settings' else '' }}" href="/settings">Уведомления</a>
         {% endif %}
         <a class="nav-link {{ 'active' if active_page == 'status' else '' }}" href="/status">Статусная страница</a>

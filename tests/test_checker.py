@@ -1,7 +1,9 @@
+import json
+
 import pytest
 
 from app.models import Monitor
-from app.services.checker import check_http, check_tcp
+from app.services.checker import check_dns, check_http, check_tcp, run_full_diagnostics
 
 
 def _make_http_monitor(**overrides) -> Monitor:
@@ -105,3 +107,45 @@ async def test_tcp_check_up_and_down(local_tcp_server, unused_tcp_port):
     down_outcome = await check_tcp(mon_down)
     assert down_outcome.status == "down"
     assert down_outcome.error_message is not None
+
+
+@pytest.mark.asyncio
+async def test_http_check_with_custom_headers(local_http_server):
+    base = local_http_server["base_url"]
+    mon = _make_http_monitor(
+        target=f"{base}/auth-header",
+        custom_headers_json=json.dumps({"X-Api-Key": "secret-42"}),
+    )
+    outcome = await check_http(mon)
+    assert outcome.status == "up"
+    assert outcome.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_dns_check_and_full_diagnostics(local_http_server):
+    mon_ok = Monitor(
+        id=4,
+        name="DNS Localhost",
+        monitor_type="dns",
+        target="localhost",
+        keyword="127.0.0.1",
+        timeout_seconds=2.0,
+    )
+    ok_res = await check_dns(mon_ok)
+    assert ok_res.status == "up"
+
+    mon_mismatch = Monitor(
+        id=5,
+        name="DNS Mismatch",
+        monitor_type="dns",
+        target="localhost",
+        keyword="8.8.8.8",
+        timeout_seconds=2.0,
+    )
+    bad_res = await check_dns(mon_mismatch)
+    assert bad_res.status == "down"
+
+    diag = await run_full_diagnostics(f"{local_http_server['base_url']}/ok")
+    assert diag["dns"]["ips"]
+    assert diag["http"]["status_code"] == 200
+    assert diag["tls"] is None

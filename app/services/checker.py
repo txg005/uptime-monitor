@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import socket
 import ssl
@@ -9,6 +10,7 @@ from urllib.parse import urlparse
 
 import httpx
 from cryptography import x509
+from cryptography.x509.oid import NameOID
 
 from app.models import Monitor
 from app.schemas import parse_tcp_target
@@ -24,29 +26,64 @@ class ProbeOutcome:
     error_message: str | None = None
 
 
-def _inspect_tls_sync(
-    hostname: str, port: int, timeout: float
-) -> tuple[int | None, datetime | None]:
+def _inspect_tls_details_sync(hostname: str, port: int, timeout: float) -> dict:
     context = ssl.create_default_context()
     with socket.create_connection((hostname, port), timeout=timeout) as sock:
         with context.wrap_socket(sock, server_hostname=hostname) as ssock:
             der_cert = ssock.getpeercert(binary_form=True)
             if not der_cert:
-                return None, None
+                return {"error": "No peer certificate presented"}
             cert = x509.load_der_x509_certificate(der_cert)
             expires_at = cert.not_valid_after_utc
-            remaining_seconds = (expires_at - datetime.now(UTC)).total_seconds()
-            days_remaining = math.floor(remaining_seconds / 86400)
-            return days_remaining, expires_at
+            valid_from = cert.not_valid_before_utc
+            days_remaining = math.floor((expires_at - datetime.now(UTC)).total_seconds() / 86400)
+
+            subject_cn = None
+            issuer_cn = None
+            for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME):
+                subject_cn = str(attr.value)
+            for oid in (NameOID.ORGANIZATION_NAME, NameOID.COMMON_NAME):
+                attrs = cert.issuer.get_attributes_for_oid(oid)
+                if attrs:
+                    issuer_cn = str(attrs[0].value)
+                    break
+
+            san_list: list[str] = []
+            try:
+                ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+                san_list = [str(name) for name in ext.value.get_values_for_type(x509.DNSName)]
+            except x509.ExtensionNotFound:
+                pass
+
+            return {
+                "subject_cn": subject_cn,
+                "issuer": issuer_cn,
+                "valid_from": valid_from.isoformat(),
+                "valid_until": expires_at.isoformat(),
+                "days_remaining": days_remaining,
+                "expires_at_dt": expires_at,
+                "san": san_list[:15],
+                "error": None,
+            }
 
 
 async def inspect_tls_certificate(
     hostname: str, port: int = 443, timeout: float = 5.0
 ) -> tuple[int | None, datetime | None]:
     try:
-        return await asyncio.to_thread(_inspect_tls_sync, hostname, port, timeout)
+        details = await asyncio.to_thread(_inspect_tls_details_sync, hostname, port, timeout)
+        return details.get("days_remaining"), details.get("expires_at_dt")
     except Exception:
         return None, None
+
+
+async def inspect_tls_details(hostname: str, port: int = 443, timeout: float = 5.0) -> dict:
+    try:
+        details = await asyncio.to_thread(_inspect_tls_details_sync, hostname, port, timeout)
+        details.pop("expires_at_dt", None)
+        return details
+    except Exception as exc:
+        return {"error": str(exc)[:300] or exc.__class__.__name__}
 
 
 async def check_http(
@@ -59,11 +96,20 @@ async def check_http(
 
     try:
         assert client is not None
+        headers = {"User-Agent": "PulseWatch-Monitor/1.0"}
+        if monitor.custom_headers_json:
+            try:
+                extra = json.loads(monitor.custom_headers_json)
+                if isinstance(extra, dict):
+                    headers.update({str(k): str(v) for k, v in extra.items()})
+            except json.JSONDecodeError:
+                pass
+
         response = await client.request(
             method=monitor.http_method,
             url=monitor.target,
             timeout=monitor.timeout_seconds,
-            headers={"User-Agent": "PulseWatch-Monitor/1.0"},
+            headers=headers,
         )
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
 
@@ -185,9 +231,134 @@ async def check_tcp(monitor: Monitor) -> ProbeOutcome:
                 pass
 
 
+async def check_dns(monitor: Monitor) -> ProbeOutcome:
+    host = monitor.target.strip()
+    start = time.perf_counter()
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, None),
+            timeout=monitor.timeout_seconds,
+        )
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+        ips = sorted({info[4][0] for info in infos if info[4]})
+        if not ips:
+            return ProbeOutcome(
+                status="down",
+                response_time_ms=elapsed_ms,
+                error_message=f"DNS resolved no addresses for {host}",
+            )
+
+        if monitor.keyword and monitor.keyword not in ", ".join(ips):
+            return ProbeOutcome(
+                status="down",
+                response_time_ms=elapsed_ms,
+                error_message=f"Expected IP '{monitor.keyword}' not in resolved [{', '.join(ips)}]",
+            )
+
+        if monitor.latency_threshold_ms and elapsed_ms > monitor.latency_threshold_ms:
+            return ProbeOutcome(
+                status="degraded",
+                response_time_ms=elapsed_ms,
+                error_message=(
+                    f"High DNS latency: {elapsed_ms:.0f} ms > {monitor.latency_threshold_ms} ms"
+                ),
+            )
+
+        return ProbeOutcome(status="up", response_time_ms=elapsed_ms)
+    except TimeoutError:
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+        return ProbeOutcome(
+            status="down",
+            response_time_ms=elapsed_ms,
+            error_message=f"DNS resolution timed out after {monitor.timeout_seconds}s",
+        )
+    except OSError as exc:
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+        return ProbeOutcome(
+            status="down",
+            response_time_ms=elapsed_ms,
+            error_message=str(exc)[:480] or exc.__class__.__name__,
+        )
+
+
 async def execute_check(
     monitor: Monitor, client: httpx.AsyncClient | None = None
 ) -> ProbeOutcome:
     if monitor.monitor_type == "tcp":
         return await check_tcp(monitor)
+    if monitor.monitor_type == "dns":
+        return await check_dns(monitor)
     return await check_http(monitor, client=client)
+
+
+async def run_full_diagnostics(target: str, timeout_seconds: float = 8.0) -> dict:
+    """Instant DNS + HTTP + TLS inspection for arbitrary target (like Detector404 tools)."""
+    raw = target.strip()
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        host = parsed.hostname or raw
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        http_url: str | None = raw
+        check_tls = parsed.scheme == "https"
+    elif ":" in raw and not raw.startswith("["):
+        host, port = parse_tcp_target(raw)
+        http_url = f"https://{raw}" if port == 443 else f"http://{raw}" if port == 80 else None
+        check_tls = port == 443
+    else:
+        host = raw
+        port = 443
+        http_url = f"https://{host}"
+        check_tls = True
+
+    # 1. DNS lookup
+    dns_result: dict = {"host": host, "ips": [], "latency_ms": None, "error": None}
+    t_dns = time.perf_counter()
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, None),
+            timeout=timeout_seconds,
+        )
+        dns_result["latency_ms"] = round((time.perf_counter() - t_dns) * 1000, 2)
+        dns_result["ips"] = sorted({info[4][0] for info in infos if info[4]})
+    except Exception as exc:
+        dns_result["latency_ms"] = round((time.perf_counter() - t_dns) * 1000, 2)
+        dns_result["error"] = str(exc)[:300] or exc.__class__.__name__
+
+    # 2. HTTP probe (if applicable)
+    http_result: dict | None = None
+    if http_url:
+        http_result = {
+            "url": http_url,
+            "status_code": None,
+            "final_url": None,
+            "latency_ms": None,
+            "server": None,
+            "content_type": None,
+            "error": None,
+        }
+        t_http = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=timeout_seconds) as client:
+                resp = await client.get(http_url, headers={"User-Agent": "PulseWatch-Diag/1.0"})
+                http_result["latency_ms"] = round((time.perf_counter() - t_http) * 1000, 2)
+                http_result["status_code"] = resp.status_code
+                http_result["final_url"] = str(resp.url)
+                http_result["server"] = resp.headers.get("server")
+                http_result["content_type"] = resp.headers.get("content-type")
+        except Exception as exc:
+            http_result["latency_ms"] = round((time.perf_counter() - t_http) * 1000, 2)
+            http_result["error"] = str(exc)[:300] or exc.__class__.__name__
+
+    # 3. TLS certificate inspection (if HTTPS or 443)
+    tls_result: dict | None = None
+    if check_tls and host:
+        tls_result = await inspect_tls_details(host, port=port, timeout=min(timeout_seconds, 5.0))
+
+    return {
+        "target": raw,
+        "checked_at": datetime.now(UTC).isoformat(),
+        "dns": dns_result,
+        "http": http_result,
+        "tls": tls_result,
+    }

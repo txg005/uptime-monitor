@@ -40,6 +40,22 @@ async def init_db(engine: AsyncEngine) -> None:
         if engine.url.drivername.startswith("sqlite"):
             await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         await conn.run_sync(Base.metadata.create_all)
+        if engine.url.drivername.startswith("sqlite"):
+            result = await conn.exec_driver_sql("PRAGMA table_info(monitors)")
+            existing_cols = {row[1] for row in result.fetchall()}
+            migrations = {
+                "push_token": "VARCHAR(64)",
+                "custom_headers_json": "TEXT",
+                "maintenance_until": "DATETIME",
+            }
+            for col_name, col_type in migrations.items():
+                if col_name not in existing_cols:
+                    await conn.exec_driver_sql(
+                        f"ALTER TABLE monitors ADD COLUMN {col_name} {col_type}"
+                    )
+            await conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_monitors_push_token ON monitors (push_token)"
+            )
 
 
 async def get_session_iter(

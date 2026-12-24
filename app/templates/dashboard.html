@@ -48,6 +48,7 @@
         <option value="all">Все статусы</option>
         <option value="up">Работают</option>
         <option value="issues">Сбой / Деградация</option>
+        <option value="maintenance">Техработы</option>
         <option value="paused">На паузе</option>
       </select>
     </div>
@@ -94,9 +95,11 @@
           <select id="mon-type" onchange="toggleTypeFields()">
             <option value="http">HTTP / HTTPS</option>
             <option value="tcp">TCP-порт</option>
+            <option value="dns">DNS-резолвинг</option>
+            <option value="push">Push / Heartbeat</option>
           </select>
         </div>
-        <div class="form-field full">
+        <div class="form-field full" id="target-field-wrap">
           <label for="mon-target" id="mon-target-label">URL адрес *</label>
           <input id="mon-target" required maxlength="512" placeholder="https://example.com/health" />
         </div>
@@ -109,8 +112,8 @@
             <option value="POST">POST</option>
           </select>
         </div>
-        <div class="form-field http-only">
-          <label for="mon-keyword">Ожидаемое слово в теле (опц.)</label>
+        <div class="form-field keyword-field">
+          <label for="mon-keyword" id="mon-keyword-label">Ожидаемое слово в теле (опц.)</label>
           <input id="mon-keyword" maxlength="256" placeholder="ok" />
         </div>
         <div class="form-field http-only">
@@ -120,6 +123,10 @@
         <div class="form-field http-only">
           <label for="mon-code-max">Макс. HTTP код</label>
           <input id="mon-code-max" type="number" min="100" max="599" value="299" />
+        </div>
+        <div class="form-field full http-only">
+          <label for="mon-headers">HTTP-заголовки в JSON (опц.)</label>
+          <input id="mon-headers" placeholder='{"X-Api-Key": "secret"}' />
         </div>
 
         <div class="form-field">
@@ -202,6 +209,7 @@ function renderMonitors() {
     if (!matchesText) return false;
     if (filter === "up") return m.current_status === "up";
     if (filter === "issues") return m.current_status === "down" || m.current_status === "degraded";
+    if (filter === "maintenance") return m.current_status === "maintenance";
     if (filter === "paused") return !m.is_active || m.current_status === "paused";
     return true;
   });
@@ -217,18 +225,30 @@ function renderMonitors() {
         m.last_ssl_days_remaining !== null
           ? `<div class="ssl-chip ${m.last_ssl_days_remaining <= m.ssl_warn_days ? "warn" : ""}">SSL: ${m.last_ssl_days_remaining} дн.</div>`
           : "";
+      const maintHtml = m.maintenance_until
+        ? `<div class="ssl-chip warn">ТО до ${PulseWatch.formatTime(m.maintenance_until)}</div>`
+        : "";
+      const pushHtml =
+        m.monitor_type === "push" && m.push_token
+          ? `<div class="muted" style="font-size:0.78rem; margin-top:2px;">Ping: <span class="mono">/api/push/${PulseWatch.escapeHtml(m.push_token)}</span></div>`
+          : "";
       const errHtml = m.last_error
         ? `<div class="muted" style="color:#fca5a5; font-size:0.78rem; margin-top:3px;">${PulseWatch.escapeHtml(m.last_error)}</div>`
         : "";
       const lat = m.last_response_time_ms !== null ? `${Math.round(m.last_response_time_ms)} мс` : "—";
       const up24 = m.uptime_24h !== null ? `${m.uptime_24h}%` : "—";
+      const inMaint = m.current_status === "maintenance";
+      const checkBtn =
+        m.monitor_type === "push"
+          ? `<button class="btn btn-sm" type="button" onclick="sendPushPing('${PulseWatch.escapeHtml(m.push_token || "")}')">Пинг</button>`
+          : `<button class="btn btn-sm" type="button" onclick="checkNow(${m.id}, this)">Проверить</button>`;
       return `
         <tr>
           <td>${PulseWatch.statusBadge(m.current_status)}</td>
           <td>
             <a href="/monitors/${m.id}" style="font-weight:600; color:var(--text);">${PulseWatch.escapeHtml(m.name)}</a>
             <div class="mono muted">${PulseWatch.escapeHtml(m.target)}</div>
-            ${sslHtml}${errHtml}
+            ${pushHtml}${maintHtml}${sslHtml}${errHtml}
           </td>
           <td><span class="badge badge-type">${PulseWatch.escapeHtml(m.monitor_type)}</span></td>
           <td class="num">${lat}</td>
@@ -236,7 +256,8 @@ function renderMonitors() {
           <td class="muted">${PulseWatch.formatTime(m.last_checked_at)}</td>
           <td>
             <div class="actions-cell">
-              <button class="btn btn-sm" type="button" onclick="checkNow(${m.id}, this)">Проверить</button>
+              ${checkBtn}
+              <button class="btn btn-sm" type="button" onclick="toggleMaintenance(${m.id}, ${inMaint ? 0 : 60})" title="${inMaint ? "Завершить техработы" : "Включить режим ТО на 60 мин"}">${inMaint ? "Стоп ТО" : "ТО"}</button>
               <button class="btn btn-sm" type="button" onclick="toggleMonitor(${m.id})">${m.is_active ? "Пауза" : "Запуск"}</button>
               <button class="btn btn-sm" type="button" onclick="openMonitorModal(${m.id})">Изм.</button>
               <button class="btn btn-sm btn-danger" type="button" onclick="deleteMonitor(${m.id})">Удалить</button>
@@ -248,16 +269,44 @@ function renderMonitors() {
 }
 
 function toggleTypeFields() {
-  const isHttp = document.getElementById("mon-type").value === "http";
+  const t = document.getElementById("mon-type").value;
+  const isHttp = t === "http";
+  const isPush = t === "push";
+  const isDns = t === "dns";
+
   document.querySelectorAll(".http-only").forEach((el) => {
     el.style.display = isHttp ? "flex" : "none";
   });
-  document.getElementById("mon-target-label").textContent = isHttp
-    ? "URL адрес *"
-    : "Хост и порт (host:port) *";
-  document.getElementById("mon-target").placeholder = isHttp
-    ? "https://example.com/health"
-    : "127.0.0.1:5432";
+  document.querySelectorAll(".keyword-field").forEach((el) => {
+    el.style.display = isHttp || isDns ? "flex" : "none";
+  });
+  document.getElementById("mon-keyword-label").textContent = isDns
+    ? "Ожидаемый IP (опц.)"
+    : "Ожидаемое слово в теле (опц.)";
+  document.getElementById("mon-keyword").placeholder = isDns ? "93.184.216.34" : "ok";
+
+  const targetWrap = document.getElementById("target-field-wrap");
+  const targetInput = document.getElementById("mon-target");
+  if (isPush) {
+    targetWrap.style.display = "none";
+    targetInput.required = false;
+    if (!targetInput.value) targetInput.value = "heartbeat";
+  } else {
+    targetWrap.style.display = "flex";
+    targetInput.required = true;
+    if (targetInput.value === "heartbeat") targetInput.value = "";
+  }
+
+  if (isHttp) {
+    document.getElementById("mon-target-label").textContent = "URL адрес *";
+    targetInput.placeholder = "https://example.com/health";
+  } else if (t === "tcp") {
+    document.getElementById("mon-target-label").textContent = "Хост и порт (host:port) *";
+    targetInput.placeholder = "127.0.0.1:5432";
+  } else if (isDns) {
+    document.getElementById("mon-target-label").textContent = "Доменное имя *";
+    targetInput.placeholder = "example.com";
+  }
 }
 
 function openMonitorModal(monitorId = null) {
@@ -286,10 +335,12 @@ function openMonitorModal(monitorId = null) {
     document.getElementById("mon-failures").value = mon.failure_threshold;
     document.getElementById("mon-ssl-days").value = mon.ssl_warn_days;
     document.getElementById("mon-check-ssl").checked = mon.check_ssl;
+    document.getElementById("mon-headers").value = "";
   } else {
     document.getElementById("modal-title").textContent = "Новый монитор";
     document.getElementById("mon-type").value = "http";
     document.getElementById("mon-check-ssl").checked = true;
+    document.getElementById("mon-headers").value = "";
   }
   toggleTypeFields();
   document.getElementById("monitor-modal").classList.add("open");
@@ -307,10 +358,30 @@ async function saveMonitor(event) {
   const id = document.getElementById("mon-id").value;
   const latRaw = document.getElementById("mon-latency").value.trim();
   const keywordRaw = document.getElementById("mon-keyword").value.trim();
+  const headersRaw = document.getElementById("mon-headers").value.trim();
+  let customHeaders;
+  if (headersRaw) {
+    try {
+      const parsedHeaders = JSON.parse(headersRaw);
+      if (!parsedHeaders || typeof parsedHeaders !== "object" || Array.isArray(parsedHeaders)) {
+        throw new Error("HTTP-заголовки должны быть JSON-объектом");
+      }
+      customHeaders = parsedHeaders;
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.add("visible");
+      return;
+    }
+  } else if (!id) {
+    customHeaders = null;
+  }
+
+  const monType = document.getElementById("mon-type").value;
+  const rawTarget = document.getElementById("mon-target").value.trim();
   const payload = {
     name: document.getElementById("mon-name").value.trim(),
-    monitor_type: document.getElementById("mon-type").value,
-    target: document.getElementById("mon-target").value.trim(),
+    monitor_type: monType,
+    target: monType === "push" && !rawTarget ? "heartbeat" : rawTarget,
     http_method: document.getElementById("mon-method").value,
     keyword: keywordRaw || null,
     expected_status_min: Number(document.getElementById("mon-code-min").value),
@@ -322,6 +393,9 @@ async function saveMonitor(event) {
     ssl_warn_days: Number(document.getElementById("mon-ssl-days").value),
     check_ssl: document.getElementById("mon-check-ssl").checked,
   };
+  if (customHeaders !== undefined) {
+    payload.custom_headers = customHeaders;
+  }
 
   try {
     if (id) {
@@ -364,6 +438,30 @@ async function checkNow(id, btn) {
 async function toggleMonitor(id) {
   try {
     await PulseWatch.apiFetch(`/api/monitors/${id}/toggle`, { method: "POST" });
+    await loadDashboard();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+async function toggleMaintenance(id, minutes) {
+  try {
+    await PulseWatch.apiFetch(`/api/monitors/${id}/maintenance`, {
+      method: "POST",
+      body: JSON.stringify({ minutes }),
+    });
+    PulseWatch.showToast(minutes > 0 ? `Режим техработ включён (${minutes} мин)` : "Техработы завершены");
+    await loadDashboard();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  }
+}
+
+async function sendPushPing(token) {
+  if (!token) return;
+  try {
+    await PulseWatch.apiFetch(`/api/push/${token}`, { method: "POST" });
+    PulseWatch.showToast("Heartbeat отправлен");
     await loadDashboard();
   } catch (err) {
     PulseWatch.showToast(err.message, true);

@@ -1,3 +1,4 @@
+from datetime import timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
@@ -8,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.deps import get_app_settings, get_current_user_optional, get_db
-from app.models import Incident, Monitor, User
+from app.models import Incident, Monitor, User, utc_now
 from app.security import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -140,6 +141,20 @@ async def settings_page(
     )
 
 
+@router.get("/tools", response_class=HTMLResponse)
+async def diagnostics_page(
+    request: Request,
+    user: User | None = Depends(get_current_user_optional),
+):
+    if user is None:
+        return _login_redirect()
+    return templates.TemplateResponse(
+        request=request,
+        name="tools.html",
+        context={"user": user, "active_page": "tools"},
+    )
+
+
 @router.get("/status", response_class=HTMLResponse)
 async def public_status_page(
     request: Request,
@@ -187,6 +202,17 @@ async def public_status_page(
         )
     ).all()
 
+    recent_cutoff = utc_now() - timedelta(days=7)
+    recent_incidents = (
+        await db.execute(
+            select(Incident, Monitor.name)
+            .join(Monitor, Incident.monitor_id == Monitor.id)
+            .where(Incident.status == "resolved", Incident.started_at >= recent_cutoff)
+            .order_by(Incident.started_at.desc())
+            .limit(10)
+        )
+    ).all()
+
     return templates.TemplateResponse(
         request=request,
         name="status.html",
@@ -197,5 +223,6 @@ async def public_status_page(
             "overall_label": overall[1],
             "service_cards": service_cards,
             "open_incidents": open_incidents,
+            "recent_incidents": recent_incidents,
         },
     )

@@ -1,5 +1,7 @@
 import asyncio
 import json
+import secrets
+from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import PlainTextResponse, StreamingResponse
@@ -22,8 +24,10 @@ from app.schemas import (
     AlertLogRead,
     ChangePasswordRequest,
     CheckResultRead,
+    DiagnoseRequest,
     IncidentRead,
     LoginRequest,
+    MaintenanceRequest,
     MonitorBase,
     MonitorCreate,
     MonitorRead,
@@ -45,10 +49,58 @@ from app.services.analytics import (
     generate_summary_sla_csv,
     parse_period,
 )
-from app.services.monitor_engine import EventBroadcaster, run_single_check
+from app.services.checker import run_full_diagnostics
+from app.services.monitor_engine import (
+    EventBroadcaster,
+    record_push_heartbeat,
+    run_single_check,
+)
 from app.services.notifier import mask_channel_config, send_test_alert
 
 router = APIRouter(prefix="/api", tags=["api"])
+
+
+def _mask_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
+    if not headers:
+        return None
+    sensitive_tokens = ("auth", "token", "key", "secret", "cookie", "pass")
+    return {
+        k: ("***" if any(s in k.lower() for s in sensitive_tokens) else v)
+        for k, v in headers.items()
+    }
+
+
+def _to_monitor_read(monitor: Monitor, uptime_24h: float | None = None) -> MonitorRead:
+    headers = json.loads(monitor.custom_headers_json) if monitor.custom_headers_json else None
+    return MonitorRead(
+        id=monitor.id,
+        name=monitor.name,
+        monitor_type=monitor.monitor_type,  # type: ignore[arg-type]
+        target=monitor.target,
+        http_method=monitor.http_method,  # type: ignore[arg-type]
+        expected_status_min=monitor.expected_status_min,
+        expected_status_max=monitor.expected_status_max,
+        keyword=monitor.keyword,
+        custom_headers=_mask_headers(headers),
+        interval_seconds=monitor.interval_seconds,
+        timeout_seconds=monitor.timeout_seconds,
+        latency_threshold_ms=monitor.latency_threshold_ms,
+        failure_threshold=monitor.failure_threshold,
+        check_ssl=monitor.check_ssl,
+        ssl_warn_days=monitor.ssl_warn_days,
+        is_active=monitor.is_active,
+        current_status=monitor.current_status,
+        consecutive_failures=monitor.consecutive_failures,
+        push_token=monitor.push_token,
+        maintenance_until=monitor.maintenance_until,
+        last_checked_at=monitor.last_checked_at,
+        last_ssl_days_remaining=monitor.last_ssl_days_remaining,
+        last_response_time_ms=monitor.last_response_time_ms,
+        last_error=monitor.last_error,
+        created_at=monitor.created_at,
+        updated_at=monitor.updated_at,
+        uptime_24h=uptime_24h,
+    )
 
 
 def _to_channel_read(channel: AlertChannel) -> AlertChannelRead:
@@ -125,6 +177,17 @@ async def public_status(db: AsyncSession = Depends(get_db)) -> dict:
         )
     ).all()
 
+    recent_cutoff = utc_now() - timedelta(days=7)
+    recent_incidents_rows = (
+        await db.execute(
+            select(Incident, Monitor.name)
+            .join(Monitor, Incident.monitor_id == Monitor.id)
+            .where(Incident.status == "resolved", Incident.started_at >= recent_cutoff)
+            .order_by(Incident.started_at.desc())
+            .limit(10)
+        )
+    ).all()
+
     return {
         "overall_status": overall,
         "generated_at": utc_now().isoformat(),
@@ -150,6 +213,40 @@ async def public_status(db: AsyncSession = Depends(get_db)) -> dict:
             }
             for inc, mon_name in open_incidents_rows
         ],
+        "recent_incidents": [
+            {
+                "id": inc.id,
+                "monitor_id": inc.monitor_id,
+                "monitor_name": mon_name,
+                "started_at": inc.started_at.isoformat(),
+                "resolved_at": inc.resolved_at.isoformat() if inc.resolved_at else None,
+                "duration_seconds": inc.duration_seconds,
+                "cause": inc.cause,
+            }
+            for inc, mon_name in recent_incidents_rows
+        ],
+    }
+
+
+@router.api_route("/push/{push_token}", methods=["GET", "POST"])
+async def receive_push_heartbeat(
+    push_token: str,
+    request: Request,
+    broadcaster: EventBroadcaster = Depends(get_broadcaster),
+) -> dict:
+    result = await record_push_heartbeat(
+        session_factory=request.app.state.session_factory,
+        push_token=push_token,
+        broadcaster=broadcaster,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Active push monitor not found")
+    monitor, check = result
+    return {
+        "ok": True,
+        "monitor_id": monitor.id,
+        "status": monitor.current_status,
+        "checked_at": check.checked_at.isoformat(),
     }
 
 
@@ -283,12 +380,7 @@ async def list_monitors(
 ) -> list[MonitorRead]:
     monitors = (await db.scalars(select(Monitor).order_by(Monitor.id.asc()))).all()
     uptimes = await compute_bulk_uptime_24h(db, [m.id for m in monitors])
-    items: list[MonitorRead] = []
-    for mon in monitors:
-        dto = MonitorRead.model_validate(mon)
-        dto.uptime_24h = uptimes.get(mon.id)
-        items.append(dto)
-    return items
+    return [_to_monitor_read(mon, uptimes.get(mon.id)) for mon in monitors]
 
 
 @router.post("/monitors", response_model=MonitorRead, status_code=status.HTTP_201_CREATED)
@@ -298,16 +390,21 @@ async def create_monitor(
     db: AsyncSession = Depends(get_db),
 ) -> MonitorRead:
     data = payload.model_dump()
-    if not data["is_active"]:
-        initial_status = "paused"
-    else:
-        initial_status = "unknown"
+    custom_headers = data.pop("custom_headers", None)
+    data["custom_headers_json"] = json.dumps(custom_headers) if custom_headers else None
 
+    if data["monitor_type"] == "push":
+        token = secrets.token_urlsafe(16)
+        data["push_token"] = token
+        if data["target"] == "heartbeat":
+            data["target"] = f"/api/push/{token}"
+
+    initial_status = "paused" if not data["is_active"] else "unknown"
     monitor = Monitor(**data, current_status=initial_status)
     db.add(monitor)
     await db.commit()
     await db.refresh(monitor)
-    return MonitorRead.model_validate(monitor)
+    return _to_monitor_read(monitor)
 
 
 @router.get("/monitors/{monitor_id}", response_model=MonitorRead)
@@ -318,9 +415,7 @@ async def get_monitor(
 ) -> MonitorRead:
     monitor = await _get_monitor_or_404(db, monitor_id)
     uptimes = await compute_bulk_uptime_24h(db, [monitor.id])
-    dto = MonitorRead.model_validate(monitor)
-    dto.uptime_24h = uptimes.get(monitor.id)
-    return dto
+    return _to_monitor_read(monitor, uptimes.get(monitor.id))
 
 
 @router.patch("/monitors/{monitor_id}", response_model=MonitorRead)
@@ -332,6 +427,9 @@ async def update_monitor(
 ) -> MonitorRead:
     monitor = await _get_monitor_or_404(db, monitor_id)
     updates = payload.model_dump(exclude_unset=True)
+    existing_headers = (
+        json.loads(monitor.custom_headers_json) if monitor.custom_headers_json else None
+    )
 
     merged = {
         "name": monitor.name,
@@ -341,6 +439,7 @@ async def update_monitor(
         "expected_status_min": monitor.expected_status_min,
         "expected_status_max": monitor.expected_status_max,
         "keyword": monitor.keyword,
+        "custom_headers": existing_headers,
         "interval_seconds": monitor.interval_seconds,
         "timeout_seconds": monitor.timeout_seconds,
         "latency_threshold_ms": monitor.latency_threshold_ms,
@@ -356,8 +455,16 @@ async def update_monitor(
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
     was_active = monitor.is_active
-    for key, val in validated.model_dump().items():
+    validated_data = validated.model_dump()
+    custom_headers = validated_data.pop("custom_headers", None)
+    for key, val in validated_data.items():
         setattr(monitor, key, val)
+    if "custom_headers" in updates:
+        monitor.custom_headers_json = json.dumps(custom_headers) if custom_headers else None
+
+    if monitor.monitor_type == "push" and not monitor.push_token:
+        monitor.push_token = secrets.token_urlsafe(16)
+        monitor.target = f"/api/push/{monitor.push_token}"
 
     if was_active and not monitor.is_active:
         monitor.current_status = "paused"
@@ -368,9 +475,7 @@ async def update_monitor(
     await db.commit()
     await db.refresh(monitor)
     uptimes = await compute_bulk_uptime_24h(db, [monitor.id])
-    dto = MonitorRead.model_validate(monitor)
-    dto.uptime_24h = uptimes.get(monitor.id)
-    return dto
+    return _to_monitor_read(monitor, uptimes.get(monitor.id))
 
 
 @router.delete("/monitors/{monitor_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -400,7 +505,27 @@ async def toggle_monitor(
         monitor.current_status = "unknown"
     await db.commit()
     await db.refresh(monitor)
-    return MonitorRead.model_validate(monitor)
+    return _to_monitor_read(monitor)
+
+
+@router.post("/monitors/{monitor_id}/maintenance", response_model=MonitorRead)
+async def set_monitor_maintenance(
+    monitor_id: int,
+    payload: MaintenanceRequest,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> MonitorRead:
+    monitor = await _get_monitor_or_404(db, monitor_id)
+    if payload.minutes > 0:
+        monitor.maintenance_until = utc_now() + timedelta(minutes=payload.minutes)
+        monitor.current_status = "maintenance"
+        monitor.consecutive_failures = 0
+    else:
+        monitor.maintenance_until = None
+        monitor.current_status = "unknown" if monitor.is_active else "paused"
+    await db.commit()
+    await db.refresh(monitor)
+    return _to_monitor_read(monitor)
 
 
 @router.post("/monitors/{monitor_id}/check")
@@ -411,7 +536,12 @@ async def trigger_manual_check(
     db: AsyncSession = Depends(get_db),
     broadcaster: EventBroadcaster = Depends(get_broadcaster),
 ) -> dict:
-    await _get_monitor_or_404(db, monitor_id)
+    monitor = await _get_monitor_or_404(db, monitor_id)
+    if monitor.monitor_type == "push":
+        raise HTTPException(
+            status_code=400,
+            detail="Push monitors expect passive heartbeats at /api/push/{token}",
+        )
     result = await run_single_check(
         session_factory=request.app.state.session_factory,
         monitor_id=monitor_id,
@@ -421,9 +551,17 @@ async def trigger_manual_check(
         raise HTTPException(status_code=404, detail="Monitor not found")
     updated_monitor, check = result
     return {
-        "monitor": MonitorRead.model_validate(updated_monitor),
+        "monitor": _to_monitor_read(updated_monitor),
         "check": CheckResultRead.model_validate(check),
     }
+
+
+@router.post("/diagnose")
+async def diagnose_target(
+    payload: DiagnoseRequest,
+    _admin: User = Depends(require_admin),
+) -> dict:
+    return await run_full_diagnostics(payload.target, timeout_seconds=payload.timeout_seconds)
 
 
 @router.get("/monitors/{monitor_id}/checks", response_model=list[CheckResultRead])

@@ -388,6 +388,11 @@ async def test_svg_badge_and_monitors_export_import(client, auth_client, local_h
     assert imported.status_code == 201
     assert imported.json() == {"created": 1, "skipped": 1, "total": 2}
 
+    prune_resp = await auth_client.post("/api/system/prune")
+    assert prune_resp.status_code == 200
+    assert prune_resp.json()["deleted"] == 0
+    assert prune_resp.json()["retention_days"] == 30
+
 
 @pytest.mark.asyncio
 async def test_background_scheduler_executes_checks(tmp_path: Path, local_http_server):

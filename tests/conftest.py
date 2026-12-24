@@ -38,6 +38,13 @@ def _make_handler(received_webhooks: list[dict], dynamic_state: dict):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif self.path == "/very-slow":
+                time.sleep(1.3)
+                body = b"too-late"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             elif self.path == "/bad-body":
                 body = b"maintenance mode"
                 self.send_response(200)

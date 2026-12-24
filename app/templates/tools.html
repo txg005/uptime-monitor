@@ -5,7 +5,7 @@
 <div class="page-header">
   <div>
     <h1 class="page-title">Быстрая диагностика веб-сервиса</h1>
-    <p class="page-subtitle">Мгновенная проверка DNS-резолвинга, HTTP-ответа и параметров X.509 SSL/TLS-сертификата без добавления в мониторинг</p>
+    <p class="page-subtitle">Мгновенная проверка DNS-резолвинга, TCP-порта, HTTP-ответа и параметров X.509 SSL/TLS-сертификата</p>
   </div>
 </div>
 
@@ -17,10 +17,23 @@
   <div id="diag-error" class="form-error" style="margin-top:12px;"></div>
 </section>
 
-<div id="diag-results" style="display:none; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:16px;">
+<div id="diag-action-bar" class="card" style="display:none; margin-bottom:16px; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+  <div>
+    <strong id="diag-summary-target" class="mono"></strong>
+    <span class="muted" style="margin-left:8px;">Готово к постановке на постоянный мониторинг</span>
+  </div>
+  <button id="add-monitor-btn" class="btn btn-primary" type="button" onclick="addDiagnosedMonitor()">+ Добавить в мониторинг</button>
+</div>
+
+<div id="diag-results" style="display:none; grid-template-columns:repeat(auto-fit, minmax(460px, 1fr)); gap:16px;">
   <section class="card">
     <h2 style="margin:0 0 12px; font-size:1.05rem;">DNS-резолвинг</h2>
     <div id="diag-dns"></div>
+  </section>
+
+  <section class="card">
+    <h2 style="margin:0 0 12px; font-size:1.05rem;">TCP-порт</h2>
+    <div id="diag-tcp"></div>
   </section>
 
   <section class="card">
@@ -37,6 +50,8 @@
 
 {% block scripts %}
 <script>
+let lastDiagnostics = null;
+
 async function runDiag(event) {
   event.preventDefault();
   const target = document.getElementById("diag-target").value.trim();
@@ -52,6 +67,7 @@ async function runDiag(event) {
       method: "POST",
       body: JSON.stringify({ target, timeout_seconds: 8.0 }),
     });
+    lastDiagnostics = data;
     renderDiagResults(data);
   } catch (err) {
     errBox.textContent = err.message;
@@ -72,6 +88,10 @@ function kvRow(label, val, isMono = false) {
 
 function renderDiagResults(data) {
   document.getElementById("diag-results").style.display = "grid";
+  if (data.suggested_monitor) {
+    document.getElementById("diag-action-bar").style.display = "flex";
+    document.getElementById("diag-summary-target").textContent = data.suggested_monitor.target;
+  }
 
   const d = data.dns || {};
   document.getElementById("diag-dns").innerHTML = d.error
@@ -80,6 +100,19 @@ function renderDiagResults(data) {
         kvRow("Хост", d.host, true),
         kvRow("Время резолвинга", d.latency_ms !== null ? `${d.latency_ms} мс` : "—"),
         kvRow("IP-адреса", (d.ips || []).join(", ") || "—", true),
+      ].join("");
+
+  const tcp = data.tcp || {};
+  document.getElementById("diag-tcp").innerHTML = tcp.error
+    ? [
+        kvRow("Адрес", `${tcp.host}:${tcp.port}`, true),
+        kvRow("Состояние", "Недоступен"),
+        `<div style="color:#fca5a5; margin-top:8px; font-size:0.85rem;">${PulseWatch.escapeHtml(tcp.error)}</div>`,
+      ].join("")
+    : [
+        kvRow("Адрес", `${tcp.host}:${tcp.port}`, true),
+        kvRow("Состояние", tcp.reachable ? "Порт открыт" : "Закрыт"),
+        kvRow("Время соединения", tcp.latency_ms !== null ? `${tcp.latency_ms} мс` : "—"),
       ].join("");
 
   const h = data.http;
@@ -108,6 +141,23 @@ function renderDiagResults(data) {
           kvRow("Истекает", PulseWatch.formatTime(t.valid_until)),
           kvRow("SAN-домены", (t.san || []).join(", ") || "—", true),
         ].join("");
+}
+
+async function addDiagnosedMonitor() {
+  if (!lastDiagnostics || !lastDiagnostics.suggested_monitor) return;
+  const btn = document.getElementById("add-monitor-btn");
+  btn.disabled = true;
+  try {
+    const mon = await PulseWatch.apiFetch("/api/monitors", {
+      method: "POST",
+      body: JSON.stringify(lastDiagnostics.suggested_monitor),
+    });
+    await PulseWatch.apiFetch(`/api/monitors/${mon.id}/check`, { method: "POST" });
+    window.location.href = `/monitors/${mon.id}`;
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+    btn.disabled = false;
+  }
 }
 </script>
 {% endblock %}

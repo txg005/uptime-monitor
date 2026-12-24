@@ -54,6 +54,7 @@ from app.services.analytics import (
 from app.services.checker import run_full_diagnostics
 from app.services.monitor_engine import (
     EventBroadcaster,
+    prune_old_checks,
     record_push_heartbeat,
     run_single_check,
 )
@@ -930,3 +931,15 @@ async def list_alert_logs(
         dto.monitor_name = mon_name
         result.append(dto)
     return result
+
+
+@router.post("/system/prune")
+async def prune_history_now(
+    request: Request,
+    _admin: User = Depends(require_admin),
+    settings: Settings = Depends(get_app_settings),
+) -> dict:
+    deleted = await prune_old_checks(
+        request.app.state.session_factory, settings.history_retention_days
+    )
+    return {"deleted": deleted, "retention_days": settings.history_retention_days}

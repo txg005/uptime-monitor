@@ -1,9 +1,25 @@
 import json
+import socket
+import ssl
+import threading
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 from app.models import Monitor
-from app.services.checker import check_dns, check_http, check_tcp, run_full_diagnostics
+from app.services.checker import (
+    check_dns,
+    check_http,
+    check_tcp,
+    inspect_tls_certificate,
+    inspect_tls_details,
+    run_full_diagnostics,
+)
 
 
 def _make_http_monitor(**overrides) -> Monitor:
@@ -147,8 +163,10 @@ async def test_dns_check_and_full_diagnostics(local_http_server):
 
     diag = await run_full_diagnostics(f"{local_http_server['base_url']}/ok")
     assert diag["dns"]["ips"]
+    assert diag["tcp"]["reachable"] is True
     assert diag["http"]["status_code"] == 200
     assert diag["tls"] is None
+    assert diag["suggested_monitor"]["monitor_type"] == "http"
 
 
 @pytest.mark.asyncio
@@ -165,3 +183,95 @@ async def test_http_json_path_assertion(local_http_server):
     bad_res = await check_http(bad_mon)
     assert bad_res.status == "down"
     assert "JSON 'status'" in (bad_res.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_http_timeout(local_http_server):
+    base = local_http_server["base_url"]
+    mon = _make_http_monitor(target=f"{base}/very-slow", timeout_seconds=0.3)
+    outcome = await check_http(mon)
+    assert outcome.status == "down"
+    assert "timed out" in (outcome.error_message or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_tls_certificate_inspection_against_local_ssl_server(tmp_path: Path, monkeypatch):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name(
+        [
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "PulseWatch Test CA"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "localhost"),
+        ]
+    )
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = tmp_path / "cert.pem"
+    key_path = tmp_path / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(5)
+    port = sock.getsockname()[1]
+    stop = threading.Event()
+
+    def _serve():
+        sock.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                with server_ctx.wrap_socket(conn, server_side=True) as sconn:
+                    sconn.settimeout(0.5)
+                    try:
+                        sconn.recv(16)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+
+    client_ctx = ssl.create_default_context(cafile=str(cert_path))
+    monkeypatch.setattr(ssl, "create_default_context", lambda: client_ctx)
+
+    try:
+        details = await inspect_tls_details("localhost", port=port, timeout=3.0)
+        assert details["error"] is None
+        assert details["subject_cn"] == "localhost"
+        assert details["issuer"] == "PulseWatch Test CA"
+        assert "localhost" in details["san"]
+        assert 28 <= details["days_remaining"] <= 30
+
+        days, exp = await inspect_tls_certificate("localhost", port=port, timeout=3.0)
+        assert days is not None and 28 <= days <= 30
+        assert exp is not None
+    finally:
+        stop.set()
+        sock.close()
+        thread.join(timeout=2)

@@ -365,7 +365,35 @@ async def run_full_diagnostics(target: str, timeout_seconds: float = 8.0) -> dic
         dns_result["latency_ms"] = round((time.perf_counter() - t_dns) * 1000, 2)
         dns_result["error"] = str(exc)[:300] or exc.__class__.__name__
 
-    # 2. HTTP probe (if applicable)
+    # 2. TCP port reachability
+    tcp_result: dict = {
+        "host": host,
+        "port": port,
+        "reachable": False,
+        "latency_ms": None,
+        "error": None,
+    }
+    t_tcp = time.perf_counter()
+    tcp_writer = None
+    try:
+        _, tcp_writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port),
+            timeout=min(timeout_seconds, 5.0),
+        )
+        tcp_result["latency_ms"] = round((time.perf_counter() - t_tcp) * 1000, 2)
+        tcp_result["reachable"] = True
+    except Exception as exc:
+        tcp_result["latency_ms"] = round((time.perf_counter() - t_tcp) * 1000, 2)
+        tcp_result["error"] = str(exc)[:300] or exc.__class__.__name__
+    finally:
+        if tcp_writer is not None:
+            tcp_writer.close()
+            try:
+                await tcp_writer.wait_closed()
+            except Exception:
+                pass
+
+    # 3. HTTP probe (if applicable)
     http_result: dict | None = None
     if http_url:
         http_result = {
@@ -390,15 +418,22 @@ async def run_full_diagnostics(target: str, timeout_seconds: float = 8.0) -> dic
             http_result["latency_ms"] = round((time.perf_counter() - t_http) * 1000, 2)
             http_result["error"] = str(exc)[:300] or exc.__class__.__name__
 
-    # 3. TLS certificate inspection (if HTTPS or 443)
+    # 4. TLS certificate inspection (if HTTPS or 443)
     tls_result: dict | None = None
     if check_tls and host:
         tls_result = await inspect_tls_details(host, port=port, timeout=min(timeout_seconds, 5.0))
+
+    if http_url:
+        suggested = {"name": host, "monitor_type": "http", "target": http_url}
+    else:
+        suggested = {"name": f"{host}:{port}", "monitor_type": "tcp", "target": f"{host}:{port}"}
 
     return {
         "target": raw,
         "checked_at": datetime.now(UTC).isoformat(),
         "dns": dns_result,
+        "tcp": tcp_result,
         "http": http_result,
         "tls": tls_result,
+        "suggested_monitor": suggested,
     }

@@ -82,21 +82,32 @@
   </section>
 </div>
 
-<section class="card" style="margin-top:18px;">
-  <h2 style="margin:0 0 10px; font-size:1.05rem;">Резервная копия и импорт мониторов (JSON)</h2>
-  <p class="muted" style="margin-top:0;">Экспорт конфигурации всех мониторов для резервного копирования или импорт из JSON-файла.</p>
-  <div class="toolbar-group" style="margin-bottom:12px;">
-    <a class="btn" href="/api/monitors/export.json">Скачать конфигурацию (JSON)</a>
-    <input id="import-file" type="file" accept=".json,application/json" onchange="loadImportFile(event)" />
-  </div>
-  <div id="import-error" class="form-error"></div>
-  <form onsubmit="importMonitors(event)" style="display:flex; flex-direction:column; gap:10px;">
-    <textarea id="import-json" rows="4" class="mono" placeholder='{"monitors": [{"name": "Example", "monitor_type": "http", "target": "https://example.com"}]}'></textarea>
-    <div>
-      <button class="btn btn-primary" type="submit">Импортировать мониторы</button>
+<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:18px; margin-top:18px;">
+  <section class="card">
+    <h2 style="margin:0 0 10px; font-size:1.05rem;">Резервная копия и импорт мониторов (JSON)</h2>
+    <p class="muted" style="margin-top:0;">Экспорт конфигурации всех мониторов для резервного копирования или импорт из JSON-файла.</p>
+    <div class="toolbar-group" style="margin-bottom:12px;">
+      <a class="btn" href="/api/monitors/export.json">Скачать конфигурацию (JSON)</a>
+      <input id="import-file" type="file" accept=".json,application/json" onchange="loadImportFile(event)" />
     </div>
-  </form>
-</section>
+    <div id="import-error" class="form-error"></div>
+    <form onsubmit="importMonitors(event)" style="display:flex; flex-direction:column; gap:10px;">
+      <textarea id="import-json" rows="4" class="mono" placeholder='{"monitors": [{"name": "Example", "monitor_type": "http", "target": "https://example.com"}]}'></textarea>
+      <div>
+        <button class="btn btn-primary" type="submit">Импортировать мониторы</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2 style="margin:0 0 10px; font-size:1.05rem;">Состояние системы и БД</h2>
+    <p class="muted" style="margin-top:0;">Оперативная информация о планировщике проверок и политике хранения истории.</p>
+    <div id="sys-stats" style="display:flex; flex-direction:column; gap:6px; margin-bottom:14px; font-size:0.9rem;">
+      <div class="muted">Загрузка...</div>
+    </div>
+    <button class="btn" type="button" onclick="pruneHistoryNow(this)">Очистить устаревшие проверки</button>
+  </section>
+</div>
 {% endblock %}
 
 {% block scripts %}
@@ -264,13 +275,42 @@ async function importMonitors(event) {
       body: JSON.stringify(payload),
     });
     PulseWatch.showToast(`Импорт завершён: добавлено ${res.created}, пропущено ${res.skipped}`);
+    await loadSystemHealth();
   } catch (err) {
     errBox.textContent = err.message;
     errBox.classList.add("visible");
   }
 }
 
+async function loadSystemHealth() {
+  try {
+    const h = await PulseWatch.apiFetch("/api/health");
+    document.getElementById("sys-stats").innerHTML = `
+      <div>Планировщик: <strong>${h.scheduler_running ? "Активен" : "Остановлен"}</strong></div>
+      <div>Мониторов в БД: <strong class="num">${h.monitors_count}</strong></div>
+      <div>Записей проверок: <strong class="num">${h.checks_count}</strong></div>
+      <div>Глубина хранения: <strong class="num">${h.retention_days} дн.</strong></div>
+    `;
+  } catch (err) {
+    document.getElementById("sys-stats").innerHTML = `<div class="muted">${PulseWatch.escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function pruneHistoryNow(btn) {
+  btn.disabled = true;
+  try {
+    const res = await PulseWatch.apiFetch("/api/system/prune", { method: "POST" });
+    PulseWatch.showToast(`Удалено устаревших записей: ${res.deleted}`);
+    await loadSystemHealth();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 toggleChannelFields();
 loadChannels();
+loadSystemHealth();
 </script>
 {% endblock %}

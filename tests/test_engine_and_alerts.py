@@ -1,5 +1,6 @@
 import json
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -193,3 +194,45 @@ async def test_prune_old_checks_retention(test_app):
     async with session_factory() as session:
         remaining = (await session.scalars(select(CheckResult))).all()
         assert len(remaining) == 1
+
+
+@pytest.mark.asyncio
+async def test_scheduler_detects_overdue_push_monitor(tmp_path: Path):
+    import asyncio
+
+    from app.config import Settings
+    from app.main import create_app
+
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'push_sched.db').as_posix()}",
+        secret_key="push-sched-secret",
+        scheduler_tick_seconds=0.1,
+        enable_scheduler=True,
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with app.state.session_factory() as session:
+            mon = Monitor(
+                name="Overdue Push",
+                monitor_type="push",
+                target="/api/push/tok123",
+                push_token="tok123",
+                interval_seconds=10,
+                failure_threshold=1,
+                last_checked_at=utc_now() - timedelta(seconds=30),
+                current_status="up",
+            )
+            session.add(mon)
+            await session.commit()
+            await session.refresh(mon)
+            mon_id = mon.id
+
+        for _ in range(30):
+            async with app.state.session_factory() as session:
+                refreshed = await session.get(Monitor, mon_id)
+                if refreshed and refreshed.current_status == "down":
+                    assert "Heartbeat missed" in (refreshed.last_error or "")
+                    break
+            await asyncio.sleep(0.1)
+        else:
+            pytest.fail("Scheduler did not mark overdue push monitor as down")

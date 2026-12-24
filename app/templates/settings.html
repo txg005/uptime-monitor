@@ -81,6 +81,22 @@
     </div>
   </section>
 </div>
+
+<section class="card" style="margin-top:18px;">
+  <h2 style="margin:0 0 10px; font-size:1.05rem;">Резервная копия и импорт мониторов (JSON)</h2>
+  <p class="muted" style="margin-top:0;">Экспорт конфигурации всех мониторов для резервного копирования или импорт из JSON-файла.</p>
+  <div class="toolbar-group" style="margin-bottom:12px;">
+    <a class="btn" href="/api/monitors/export.json">Скачать конфигурацию (JSON)</a>
+    <input id="import-file" type="file" accept=".json,application/json" onchange="loadImportFile(event)" />
+  </div>
+  <div id="import-error" class="form-error"></div>
+  <form onsubmit="importMonitors(event)" style="display:flex; flex-direction:column; gap:10px;">
+    <textarea id="import-json" rows="4" class="mono" placeholder='{"monitors": [{"name": "Example", "monitor_type": "http", "target": "https://example.com"}]}'></textarea>
+    <div>
+      <button class="btn btn-primary" type="submit">Импортировать мониторы</button>
+    </div>
+  </form>
+</section>
 {% endblock %}
 
 {% block scripts %}
@@ -154,28 +170,7 @@ async function createChannel(event) {
       }),
     });
     document.getElementById("channel-form").reset();
-    async function changePassword(event) {
-  event.preventDefault();
-  const errBox = document.getElementById("pwd-error");
-  errBox.classList.remove("visible");
-
-  try {
-    await PulseWatch.apiFetch("/api/auth/change-password", {
-      method: "POST",
-      body: JSON.stringify({
-        current_password: document.getElementById("pwd-current").value,
-        new_password: document.getElementById("pwd-new").value,
-      }),
-    });
-    document.getElementById("pwd-form").reset();
-    PulseWatch.showToast("Пароль администратора обновлён");
-  } catch (err) {
-    errBox.textContent = err.message;
-    errBox.classList.add("visible");
-  }
-}
-
-toggleChannelFields();
+    toggleChannelFields();
     PulseWatch.showToast("Канал уведомлений добавлен");
     await loadChannels();
   } catch (err) {
@@ -238,6 +233,37 @@ async function changePassword(event) {
     });
     document.getElementById("pwd-form").reset();
     PulseWatch.showToast("Пароль администратора обновлён");
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.add("visible");
+  }
+}
+
+function loadImportFile(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("import-json").value = String(reader.result || "");
+  };
+  reader.readAsText(file);
+}
+
+async function importMonitors(event) {
+  event.preventDefault();
+  const errBox = document.getElementById("import-error");
+  errBox.classList.remove("visible");
+  const raw = document.getElementById("import-json").value.trim();
+  if (!raw) return;
+
+  try {
+    const parsed = JSON.parse(raw);
+    const payload = Array.isArray(parsed) ? { monitors: parsed } : parsed;
+    const res = await PulseWatch.apiFetch("/api/monitors/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    PulseWatch.showToast(`Импорт завершён: добавлено ${res.created}, пропущено ${res.skipped}`);
   } catch (err) {
     errBox.textContent = err.message;
     errBox.classList.add("visible");

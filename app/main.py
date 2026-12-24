@@ -22,6 +22,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         broadcaster=broadcaster,
         tick_seconds=app_settings.scheduler_tick_seconds,
         max_concurrent=app_settings.max_concurrent_checks,
+        retention_days=app_settings.history_retention_days,
     )
 
     @asynccontextmanager

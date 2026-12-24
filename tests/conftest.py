@@ -44,6 +44,13 @@ def _make_handler(received_webhooks: list[dict], dynamic_state: dict):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif self.path == "/json-health":
+                body = b'{"status":"ok","db":{"healthy":true}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             elif self.path == "/auth-header":
                 if self.headers.get("X-Api-Key") == "secret-42":
                     body = b"authorized"

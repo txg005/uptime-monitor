@@ -1,10 +1,11 @@
 import asyncio
+import html
 import json
 import secrets
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +31,7 @@ from app.schemas import (
     MaintenanceRequest,
     MonitorBase,
     MonitorCreate,
+    MonitorImportRequest,
     MonitorRead,
     MonitorUpdate,
     PeriodType,
@@ -129,8 +131,13 @@ async def _get_monitor_or_404(db: AsyncSession, monitor_id: int) -> Monitor:
 
 
 @router.get("/health")
-async def health_check(request: Request, db: AsyncSession = Depends(get_db)) -> dict:
+async def health_check(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict:
     total = await db.scalar(select(func.count(Monitor.id))) or 0
+    checks_count = await db.scalar(select(func.count(CheckResult.id))) or 0
     scheduler = getattr(request.app.state, "scheduler", None)
     scheduler_running = bool(
         scheduler is not None
@@ -141,6 +148,8 @@ async def health_check(request: Request, db: AsyncSession = Depends(get_db)) -> 
         "status": "ok",
         "scheduler_running": scheduler_running,
         "monitors_count": total,
+        "checks_count": checks_count,
+        "retention_days": settings.history_retention_days,
         "timestamp": utc_now().isoformat(),
     }
 
@@ -407,6 +416,78 @@ async def create_monitor(
     return _to_monitor_read(monitor)
 
 
+@router.get("/monitors/export.json")
+async def export_monitors_json(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    monitors = (await db.scalars(select(Monitor).order_by(Monitor.id.asc()))).all()
+    exported = [
+        {
+            "name": m.name,
+            "monitor_type": m.monitor_type,
+            "target": "heartbeat" if m.monitor_type == "push" else m.target,
+            "http_method": m.http_method,
+            "expected_status_min": m.expected_status_min,
+            "expected_status_max": m.expected_status_max,
+            "keyword": m.keyword,
+            "interval_seconds": m.interval_seconds,
+            "timeout_seconds": m.timeout_seconds,
+            "latency_threshold_ms": m.latency_threshold_ms,
+            "failure_threshold": m.failure_threshold,
+            "check_ssl": m.check_ssl,
+            "ssl_warn_days": m.ssl_warn_days,
+            "is_active": m.is_active,
+        }
+        for m in monitors
+    ]
+    return JSONResponse(
+        content={"version": 1, "exported_at": utc_now().isoformat(), "monitors": exported},
+        headers={"Content-Disposition": 'attachment; filename="pulsewatch-monitors.json"'},
+    )
+
+
+@router.post("/monitors/import", status_code=status.HTTP_201_CREATED)
+async def import_monitors_json(
+    payload: MonitorImportRequest,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    existing_pairs = set(
+        (await db.execute(select(Monitor.name, Monitor.target))).all()
+    )
+    created_count = 0
+    skipped_count = 0
+
+    for item in payload.monitors:
+        data = item.model_dump()
+        custom_headers = data.pop("custom_headers", None)
+        data["custom_headers_json"] = json.dumps(custom_headers) if custom_headers else None
+
+        if data["monitor_type"] == "push":
+            token = secrets.token_urlsafe(16)
+            data["push_token"] = token
+            if data["target"] == "heartbeat":
+                data["target"] = f"/api/push/{token}"
+
+        pair = (data["name"], data["target"])
+        if pair in existing_pairs:
+            skipped_count += 1
+            continue
+
+        initial_status = "paused" if not data["is_active"] else "unknown"
+        db.add(Monitor(**data, current_status=initial_status))
+        existing_pairs.add(pair)
+        created_count += 1
+
+    await db.commit()
+    return {
+        "created": created_count,
+        "skipped": skipped_count,
+        "total": len(payload.monitors),
+    }
+
+
 @router.get("/monitors/{monitor_id}", response_model=MonitorRead)
 async def get_monitor(
     monitor_id: int,
@@ -562,6 +643,51 @@ async def diagnose_target(
     _admin: User = Depends(require_admin),
 ) -> dict:
     return await run_full_diagnostics(payload.target, timeout_seconds=payload.timeout_seconds)
+
+
+@router.get("/monitors/{monitor_id}/badge.svg")
+async def monitor_status_badge(
+    monitor_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    monitor = await _get_monitor_or_404(db, monitor_id)
+    uptimes = await compute_bulk_uptime_24h(db, [monitor.id])
+    up_pct = uptimes.get(monitor.id)
+
+    palette = {
+        "up": ("UP", "#10b981"),
+        "degraded": ("DEGRADED", "#f59e0b"),
+        "down": ("DOWN", "#ef4444"),
+        "maintenance": ("MAINT", "#8b5cf6"),
+        "paused": ("PAUSED", "#64748b"),
+        "unknown": ("PENDING", "#64748b"),
+    }
+    status_word, color = palette.get(monitor.current_status, ("UNKNOWN", "#64748b"))
+    right_text = f"{status_word} {up_pct}%" if up_pct is not None else status_word
+    left_text = html.escape(monitor.name[:32])
+    right_esc = html.escape(right_text)
+
+    left_w = max(72, len(left_text) * 7 + 16)
+    right_w = max(64, len(right_esc) * 7 + 16)
+    total_w = left_w + right_w
+
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="20" '
+        f'role="img" aria-label="{left_text}: {right_esc}">'
+        f'<rect width="{left_w}" height="20" rx="3" fill="#1e293b"/>'
+        f'<rect x="{left_w}" width="{right_w}" height="20" rx="3" fill="{color}"/>'
+        f'<rect x="{left_w}" width="4" height="20" fill="{color}"/>'
+        f'<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,sans-serif" '
+        f'font-size="11" font-weight="600">'
+        f'<text x="{left_w / 2:.1f}" y="14">{left_text}</text>'
+        f'<text x="{left_w + right_w / 2:.1f}" y="14">{right_esc}</text>'
+        f"</g></svg>"
+    )
+    return Response(
+        content=svg,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "no-cache, max-age=0"},
+    )
 
 
 @router.get("/monitors/{monitor_id}/checks", response_model=list[CheckResultRead])

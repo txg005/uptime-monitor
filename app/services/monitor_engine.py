@@ -1,10 +1,10 @@
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from weakref import WeakKeyDictionary
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import CheckResult, Incident, Monitor, utc_now
@@ -242,6 +242,22 @@ async def record_push_heartbeat(
             return monitor, check
 
 
+async def prune_old_checks(
+    session_factory: async_sessionmaker[AsyncSession],
+    retention_days: int,
+) -> int:
+    if retention_days <= 0:
+        return 0
+    cutoff = utc_now() - timedelta(days=retention_days)
+    async with _get_write_lock(session_factory):
+        async with session_factory() as session:
+            result = await session.execute(
+                delete(CheckResult).where(CheckResult.checked_at < cutoff)
+            )
+            await session.commit()
+            return result.rowcount or 0
+
+
 class MonitorScheduler:
     """Periodic background scheduler running due checks concurrently."""
 
@@ -251,16 +267,19 @@ class MonitorScheduler:
         broadcaster: EventBroadcaster,
         tick_seconds: float = 2.0,
         max_concurrent: int = 20,
+        retention_days: int = 30,
     ) -> None:
         self.session_factory = session_factory
         self.broadcaster = broadcaster
         self.tick_seconds = tick_seconds
+        self.retention_days = retention_days
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._in_flight: set[int] = set()
         self._tasks: set[asyncio.Task] = set()
         self._stop_event = asyncio.Event()
         self._loop_task: asyncio.Task | None = None
         self._http_client: httpx.AsyncClient | None = None
+        self._last_prune_at: datetime | None = None
 
     def start(self) -> None:
         if self._loop_task is not None:
@@ -293,6 +312,13 @@ class MonitorScheduler:
         while not self._stop_event.is_set():
             try:
                 await self._dispatch_due_monitors()
+                now = utc_now()
+                if self.retention_days > 0 and (
+                    self._last_prune_at is None
+                    or (now - self._last_prune_at) >= timedelta(hours=1)
+                ):
+                    await prune_old_checks(self.session_factory, self.retention_days)
+                    self._last_prune_at = now
             except asyncio.CancelledError:
                 raise
             except Exception:

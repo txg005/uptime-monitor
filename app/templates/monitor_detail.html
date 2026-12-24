@@ -17,11 +17,26 @@
       <option value="7d">За 7 дней</option>
       <option value="30d">За 30 дней</option>
     </select>
-    <button class="btn btn-primary" type="button" onclick="runCheckNow(this)">Проверить сейчас</button>
+    {% if monitor.monitor_type == 'push' and monitor.push_token %}
+      <button class="btn btn-primary" type="button" onclick="sendDetailPing(this)">Отправить Heartbeat</button>
+    {% else %}
+      <button class="btn btn-primary" type="button" onclick="runCheckNow(this)">Проверить сейчас</button>
+    {% endif %}
+    <button id="maint-btn" class="btn" type="button" onclick="toggleDetailMaintenance()">Техработы</button>
     <a id="csv-link" class="btn" href="/api/monitors/{{ monitor.id }}/report.csv?period=24h">Экспорт CSV</a>
     <a class="btn" href="/">← Назад</a>
   </div>
 </div>
+
+{% if monitor.monitor_type == 'push' and monitor.push_token %}
+<section class="card" style="margin-bottom:18px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+  <div>
+    <strong>Точка приёма Heartbeat (cron / скрипт):</strong>
+    <span class="mono muted" id="push-endpoint">/api/push/{{ monitor.push_token }}</span>
+  </div>
+  <span class="muted">Ожидаемый интервал: {{ monitor.interval_seconds }} с</span>
+</section>
+{% endif %}
 
 <section class="kpi-grid">
   <div class="card">
@@ -65,6 +80,10 @@
   </div>
   <div class="chart-box">
     <svg id="latency-svg" class="chart-svg" viewBox="0 0 800 220" preserveAspectRatio="none"></svg>
+  </div>
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-top:8px;" class="muted">
+    <span>Синяя линия — средний отклик (мс) · Оранжевый пунктир — порог деградации</span>
+    <span class="mono">SVG-бейдж: <a href="/api/monitors/{{ monitor.id }}/badge.svg" target="_blank" rel="noopener">/api/monitors/{{ monitor.id }}/badge.svg</a></span>
   </div>
 </section>
 
@@ -110,6 +129,8 @@
 <script>
 const MONITOR_ID = {{ monitor.id }};
 
+let currentMonitorState = null;
+
 async function loadDetail() {
   const period = document.getElementById("period-select").value;
   document.getElementById("csv-link").href = `/api/monitors/${MONITOR_ID}/report.csv?period=${period}`;
@@ -122,6 +143,11 @@ async function loadDetail() {
       PulseWatch.apiFetch(`/api/incidents?monitor_id=${MONITOR_ID}&limit=20`),
     ]);
 
+    currentMonitorState = monitor;
+    const maintBtn = document.getElementById("maint-btn");
+    if (maintBtn) {
+      maintBtn.textContent = monitor.current_status === "maintenance" ? "Стоп ТО" : "ТО (60 мин)";
+    }
     document.getElementById("detail-status-badge").innerHTML = PulseWatch.statusBadge(monitor.current_status);
     document.getElementById("m-uptime").textContent =
       metrics.uptime_checks_pct !== null ? `${metrics.uptime_checks_pct}%` : "—";
@@ -267,6 +293,35 @@ async function runCheckNow(btn) {
     PulseWatch.showToast(err.message, true);
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function sendDetailPing(btn) {
+  if (!currentMonitorState || !currentMonitorState.push_token) return;
+  btn.disabled = true;
+  try {
+    await PulseWatch.apiFetch(`/api/push/${currentMonitorState.push_token}`, { method: "POST" });
+    PulseWatch.showToast("Heartbeat отправлен");
+    await loadDetail();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function toggleDetailMaintenance() {
+  const inMaint = currentMonitorState && currentMonitorState.current_status === "maintenance";
+  const minutes = inMaint ? 0 : 60;
+  try {
+    await PulseWatch.apiFetch(`/api/monitors/${MONITOR_ID}/maintenance`, {
+      method: "POST",
+      body: JSON.stringify({ minutes }),
+    });
+    PulseWatch.showToast(minutes > 0 ? "Режим техработ включён (60 мин)" : "Техработы завершены");
+    await loadDetail();
+  } catch (err) {
+    PulseWatch.showToast(err.message, true);
   }
 }
 

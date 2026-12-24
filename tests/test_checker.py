@@ -149,3 +149,19 @@ async def test_dns_check_and_full_diagnostics(local_http_server):
     assert diag["dns"]["ips"]
     assert diag["http"]["status_code"] == 200
     assert diag["tls"] is None
+
+
+@pytest.mark.asyncio
+async def test_http_json_path_assertion(local_http_server):
+    base = local_http_server["base_url"]
+    ok_mon = _make_http_monitor(
+        target=f"{base}/json-health", keyword="json:db.healthy=true"
+    )
+    assert (await check_http(ok_mon)).status == "up"
+
+    bad_mon = _make_http_monitor(
+        target=f"{base}/json-health", keyword="json:status=degraded"
+    )
+    bad_res = await check_http(bad_mon)
+    assert bad_res.status == "down"
+    assert "JSON 'status'" in (bad_res.error_message or "")

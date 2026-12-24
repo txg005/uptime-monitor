@@ -346,6 +346,50 @@ async def test_push_heartbeat_maintenance_headers_and_diagnostics(
 
 
 @pytest.mark.asyncio
+async def test_svg_badge_and_monitors_export_import(client, auth_client, local_http_server):
+    created = await auth_client.post(
+        "/api/monitors",
+        json={
+            "name": "Badge Target",
+            "monitor_type": "http",
+            "target": f"{local_http_server['base_url']}/ok",
+            "check_ssl": False,
+        },
+    )
+    assert created.status_code == 201
+    mon_id = created.json()["id"]
+    await auth_client.post(f"/api/monitors/{mon_id}/check")
+
+    badge = await client.get(f"/api/monitors/{mon_id}/badge.svg")
+    assert badge.status_code == 200
+    assert "image/svg+xml" in badge.headers["content-type"]
+    assert "Badge Target" in badge.text
+    assert "UP 100.0%" in badge.text
+
+    exported = await auth_client.get("/api/monitors/export.json")
+    assert exported.status_code == 200
+    data = exported.json()
+    assert len(data["monitors"]) == 1
+
+    imported = await auth_client.post(
+        "/api/monitors/import",
+        json={
+            "monitors": [
+                data["monitors"][0],  # duplicate -> skipped
+                {
+                    "name": "Imported DNS",
+                    "monitor_type": "dns",
+                    "target": "localhost",
+                    "interval_seconds": 120,
+                },
+            ]
+        },
+    )
+    assert imported.status_code == 201
+    assert imported.json() == {"created": 1, "skipped": 1, "total": 2}
+
+
+@pytest.mark.asyncio
 async def test_background_scheduler_executes_checks(tmp_path: Path, local_http_server):
     settings = Settings(
         database_url=f"sqlite+aiosqlite:///{(tmp_path / 'sched.db').as_posix()}",

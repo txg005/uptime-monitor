@@ -114,7 +114,7 @@
         </div>
         <div class="form-field keyword-field">
           <label for="mon-keyword" id="mon-keyword-label">Ожидаемое слово в теле (опц.)</label>
-          <input id="mon-keyword" maxlength="256" placeholder="ok" />
+          <input id="mon-keyword" maxlength="256" placeholder="ok или json:status=ok" />
         </div>
         <div class="form-field http-only">
           <label for="mon-code-min">Мин. HTTP код</label>
@@ -282,8 +282,8 @@ function toggleTypeFields() {
   });
   document.getElementById("mon-keyword-label").textContent = isDns
     ? "Ожидаемый IP (опц.)"
-    : "Ожидаемое слово в теле (опц.)";
-  document.getElementById("mon-keyword").placeholder = isDns ? "93.184.216.34" : "ok";
+    : "Ожидаемое слово / json:путь=знач. (опц.)";
+  document.getElementById("mon-keyword").placeholder = isDns ? "93.184.216.34" : "ok или json:status=ok";
 
   const targetWrap = document.getElementById("target-field-wrap");
   const targetInput = document.getElementById("mon-target");

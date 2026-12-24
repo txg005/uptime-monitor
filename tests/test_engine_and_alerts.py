@@ -4,9 +4,13 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from app.models import AlertChannel, AlertLog, Incident, Monitor, utc_now
+from app.models import AlertChannel, AlertLog, CheckResult, Incident, Monitor, utc_now
 from app.services.checker import ProbeOutcome
-from app.services.monitor_engine import EventBroadcaster, record_check_result
+from app.services.monitor_engine import (
+    EventBroadcaster,
+    prune_old_checks,
+    record_check_result,
+)
 
 
 @pytest.mark.asyncio
@@ -156,3 +160,36 @@ async def test_maintenance_window_suppresses_incidents_and_alerts(test_app):
         assert monitor.maintenance_until is None
         incidents = (await session.scalars(select(Incident))).all()
         assert len(incidents) == 1
+
+
+@pytest.mark.asyncio
+async def test_prune_old_checks_retention(test_app):
+    session_factory = test_app.state.session_factory
+    now = utc_now()
+    async with session_factory() as session:
+        mon = Monitor(name="Retention Mon", monitor_type="http", target="https://example.com")
+        session.add(mon)
+        await session.flush()
+        session.add_all(
+            [
+                CheckResult(
+                    monitor_id=mon.id,
+                    checked_at=now - timedelta(days=45),
+                    status="up",
+                    response_time_ms=10.0,
+                ),
+                CheckResult(
+                    monitor_id=mon.id,
+                    checked_at=now - timedelta(days=1),
+                    status="up",
+                    response_time_ms=12.0,
+                ),
+            ]
+        )
+        await session.commit()
+
+    deleted = await prune_old_checks(session_factory, retention_days=30)
+    assert deleted == 1
+    async with session_factory() as session:
+        remaining = (await session.scalars(select(CheckResult))).all()
+        assert len(remaining) == 1

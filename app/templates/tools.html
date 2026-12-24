@@ -64,9 +64,9 @@ async function runDiag(event) {
 
 function kvRow(label, val, isMono = false) {
   const esc = PulseWatch.escapeHtml(val ?? "—");
-  return `<div style="display:flex; justify-content:space-between; gap:10px; padding:7px 0; border-bottom:1px solid var(--border); font-size:0.88rem;">
-    <span class="muted">${PulseWatch.escapeHtml(label)}</span>
-    <span class="${isMono ? "mono" : ""}" style="text-align:right; word-break:break-all;">${esc}</span>
+  return `<div style="display:flex; justify-content:space-between; gap:12px; padding:7px 0; border-bottom:1px solid var(--border); font-size:0.88rem;">
+    <span class="muted" style="white-space:nowrap; flex-shrink:0;">${PulseWatch.escapeHtml(label)}</span>
+    <span class="${isMono ? "mono" : ""}" style="text-align:right; word-break:break-word;">${esc}</span>
   </div>`;
 }
 

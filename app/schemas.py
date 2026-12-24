@@ -129,6 +129,10 @@ class DiagnoseRequest(BaseModel):
     timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
 
 
+class MonitorImportRequest(BaseModel):
+    monitors: list[MonitorCreate] = Field(min_length=1, max_length=200)
+
+
 class CheckResultRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

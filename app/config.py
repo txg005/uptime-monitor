@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     admin_password: str = "admin123"
     scheduler_tick_seconds: float = 2.0
     max_concurrent_checks: int = 20
+    history_retention_days: int = 30
     enable_scheduler: bool = True
 
     model_config = SettingsConfigDict(

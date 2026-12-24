@@ -86,6 +86,45 @@ async def inspect_tls_details(hostname: str, port: int = 443, timeout: float = 5
         return {"error": str(exc)[:300] or exc.__class__.__name__}
 
 
+def _evaluate_keyword_or_json(response_text: str, rule: str) -> str | None:
+    if not rule.startswith("json:"):
+        if rule not in response_text:
+            return f"Expected keyword '{rule}' not found"
+        return None
+
+    expr = rule[5:].strip()
+    if "=" not in expr:
+        return "Invalid JSON rule format (expected json:path=value)"
+    path_expr, expected = expr.split("=", 1)
+    path_parts = [p for p in path_expr.strip().split(".") if p]
+    if not path_parts:
+        return "Invalid JSON rule path"
+
+    try:
+        current: object = json.loads(response_text)
+    except json.JSONDecodeError:
+        return "Response body is not valid JSON"
+
+    for part in path_parts:
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        elif isinstance(current, list) and part.isdigit() and int(part) < len(current):
+            current = current[int(part)]
+        else:
+            return f"JSON path '{path_expr.strip()}' not found"
+
+    actual_str = (
+        str(current).lower() if isinstance(current, bool) else str(current)
+    )
+    expected_norm = expected.strip().lower() if isinstance(current, bool) else expected.strip()
+    if actual_str != expected_norm:
+        return (
+            f"JSON '{path_expr.strip()}' was '{current}' "
+            f"(expected '{expected.strip()}')"
+        )
+    return None
+
+
 async def check_http(
     monitor: Monitor, client: httpx.AsyncClient | None = None
 ) -> ProbeOutcome:
@@ -125,12 +164,13 @@ async def check_http(
             )
 
         if monitor.keyword and monitor.http_method != "HEAD":
-            if monitor.keyword not in response.text:
+            mismatch = _evaluate_keyword_or_json(response.text, monitor.keyword)
+            if mismatch is not None:
                 return ProbeOutcome(
                     status="down",
                     status_code=response.status_code,
                     response_time_ms=elapsed_ms,
-                    error_message=f"Expected keyword '{monitor.keyword}' not found",
+                    error_message=mismatch[:480],
                 )
 
         ssl_days: int | None = None
